@@ -54,6 +54,8 @@ function aggregate(tabId) {
       merged.prefetchHeld = merged.prefetchHeld || guard.prefetchHeld || null;
       out.protection = merged;
     }
+    // Developer timing: the frame with the most samples is the one playing.
+    if (stats.timing && typeof stats.timing === "object" && (!out.timing || (Number(stats.timing.samples) || 0) > (Number(out.timing.samples) || 0))) out.timing = stats.timing;
     // Each frame has its own cache; the one holding the most is the one playing.
     if (stats.memory && typeof stats.memory === "object" && (!out.memory || (Number(stats.memory.bytes) || 0) > out.memory.bytes)) {
       out.memory = { bytes: Number(stats.memory.bytes) || 0, budget: Number(stats.memory.budget) || 0, aheadSeconds: Number.isFinite(stats.memory.aheadSeconds) ? stats.memory.aheadSeconds : null };

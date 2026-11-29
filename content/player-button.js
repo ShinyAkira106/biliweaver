@@ -397,6 +397,7 @@
       <div class="row"><span data-i18n="avoidPcdn"></span><button class="toggle" data-key="avoidPcdn" role="switch" data-i18n-aria="avoidPcdn"><i></i></button></div>
       <div class="row live-only"><span data-i18n="preferHls"></span><button class="toggle" data-key="preferHls" role="switch" data-i18n-aria="preferHls"><i></i></button></div>
       <button class="row nav-row" data-open="selftest-view"><span data-i18n="selfTest"></span><span class="value"><span data-current="selftest"></span><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
+      <button class="row nav-row dev-only" data-open="timing-view" hidden><span data-i18n="timing"></span><span class="value"><span data-current="timing"></span><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
       <button class="row nav-row" data-open="lang-view" aria-haspopup="menu"><span data-i18n="language"></span><span class="value"><span data-current="language"></span><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
       <div class="hosts" data-stat="hosts"></div>
       <div class="foot">
@@ -411,6 +412,15 @@
         <div class="foot">
           <span class="note marquee"><span data-i18n="selfTestHint"></span></span>
           <button class="more st-run" data-i18n="runSelfTest"></button>
+        </div>
+      </div>
+      <div class="view timing-view" hidden>
+        <div class="sub-head"><button class="back" data-i18n-aria="timing"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button><span data-i18n="timing"></span></div>
+        <div class="tm-list" data-tm="list"></div>
+        <div class="foot">
+          <span class="note marquee"><span data-i18n="timingHint"></span></span>
+          <button class="more tm-clear" data-i18n="clearTiming"></button>
+          <button class="more tm-copy" data-i18n="copyReport"></button>
         </div>
       </div>
       <div class="view lang-view" hidden>
@@ -500,6 +510,12 @@
     .st-row.bad{color:hsla(0,0%,100%,.4)}
     .st-row.bad .num:last-child{color:#f69}
     .st-run[disabled]{opacity:.5;cursor:default}
+    .tm-list{display:flex;flex-direction:column;font-size:12px;font-variant-numeric:tabular-nums}
+    .tm-row{display:flex;align-items:center;justify-content:space-between;gap:12px;height:22px;color:hsla(0,0%,100%,.65)}
+    .tm-row .num{color:#fff;white-space:nowrap}
+    .tm-row.sub{padding-left:10px;color:hsla(0,0%,100%,.45)}
+    .tm-row.sub .num{color:hsla(0,0%,100%,.75)}
+    .tm-empty{font-size:12px;color:hsla(0,0%,100%,.55);padding:6px 0}
     @keyframes slide{from{opacity:.4;transform:translateX(-8px)}to{opacity:1;transform:none}}
     @keyframes slide-in{from{opacity:.4;transform:translateX(8px)}to{opacity:1;transform:none}}
     .nav-row{width:calc(100% + 12px);margin:0 -6px;padding:0 6px;border-radius:4px;text-align:left}
@@ -555,9 +571,16 @@
     root.querySelectorAll(".nav-row[data-open]").forEach((row) => row.addEventListener("click", () => {
       showView(row.dataset.open);
       if (row.dataset.open === "selftest-view" && !selfTestState.result && !selfTestState.running) runSelfTest();
+      if (row.dataset.open === "timing-view") renderTiming();
     }));
     root.querySelectorAll(".back").forEach((back) => back.addEventListener("click", () => showView("main-view")));
     root.querySelector(".st-run").addEventListener("click", () => runSelfTest());
+    root.querySelector(".tm-copy").addEventListener("click", () => copyTimingReport());
+    root.querySelector(".tm-clear").addEventListener("click", () => {
+      document.dispatchEvent(new CustomEvent("biliweaver:timing-reset"));
+      if (stats) stats.timing = null;
+      renderTiming();
+    });
     root.querySelectorAll("[data-language]").forEach((button) => {
       button.addEventListener("click", () => {
         save({ language: button.dataset.language });
@@ -572,6 +595,7 @@
     panelRoot.querySelectorAll(".view").forEach((view) => { view.hidden = !view.classList.contains(name); });
     const target = name === "lang-view" ? panelRoot.querySelector("[data-language][aria-checked=true]")
       : name === "selftest-view" ? panelRoot.querySelector(".selftest-view .back")
+        : name === "timing-view" ? panelRoot.querySelector(".timing-view .back")
         : panelRoot.querySelector(".nav-row");
     target?.focus({ preventScroll: true });
   }
@@ -656,6 +680,91 @@
     }));
   }
 
+  // ---------------------------------------------------------------------------------
+  // Developer timing: the engine's summary of real waits, and its full report on request.
+  // ---------------------------------------------------------------------------------
+  const formatMs = (value) => (value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${Math.round(value)} ms`);
+  const spreadText = (item) => (item?.count ? `${formatMs(item.p50)} · p90 ${formatMs(item.p90)} · ${item.count}` : "");
+  function renderTiming() {
+    if (!panelRoot) return;
+    const timing = stats?.timing;
+    const current = panelRoot.querySelector("[data-current=timing]");
+    if (current) current.textContent = timing?.startupMs != null ? formatMs(timing.startupMs) : timing?.samples ? String(timing.samples) : "";
+    const list = panelRoot.querySelector("[data-tm=list]");
+    if (!list || panelRoot.querySelector(".timing-view").hidden) return;
+    const rows = [];
+    const add = (key, value, sub = false) => { if (value) rows.push([key, value, sub]); };
+    if (timing) {
+      const live = location.hostname === "live.bilibili.com";
+      if (timing.startupMs != null) add(timing.startupAccelerated === false ? "timingStartupOff" : "timingStartup", formatMs(timing.startupMs));
+      if (!live) {
+        add("timingSeek", spreadText(timing.seek));
+        add("timingSeekOff", spreadText(timing.seekOff), true);
+      }
+      if (timing.stall.count) add("timingStall", `${timing.stall.count} · ${formatMs(timing.stall.totalMs)}`);
+      if (timing.stallOff.count) add("timingStallOff", `${timing.stallOff.count} · ${formatMs(timing.stallOff.totalMs)}`, true);
+      if (!live) {
+        add("timingFirstByte", spreadText(timing.firstByte));
+        add("timingPieces", spreadText(timing.piece));
+        if (timing.piece.count) add("timingBackups", `${timing.piece.backupWins} / ${timing.piece.hedged} · ${timing.piece.resumed}`, true);
+        add("timingQueue", spreadText(timing.queue.urgent));
+      } else {
+        add("timingLive", spreadText(timing.live));
+        if (timing.live.count) add("timingLiveRaces", `${timing.live.backupWins} / ${timing.live.raced}`, true);
+        add("timingLiveWait", spreadText(timing.liveWait));
+      }
+    }
+    const key = JSON.stringify(rows) + lang;
+    if (list.dataset.key === key) return;
+    list.dataset.key = key;
+    if (!rows.length) {
+      const empty = document.createElement("div");
+      empty.className = "tm-empty";
+      empty.textContent = t("timingEmpty");
+      list.replaceChildren(empty);
+      return;
+    }
+    list.replaceChildren(...rows.map(([label, value, sub]) => {
+      const row = document.createElement("div");
+      row.className = sub ? "tm-row sub" : "tm-row";
+      const name = document.createElement("span");
+      name.className = "marquee";
+      const text = document.createElement("span");
+      text.textContent = t(label);
+      name.append(text);
+      const num = document.createElement("span");
+      num.className = "num";
+      num.textContent = value;
+      row.append(name, num);
+      return row;
+    }));
+  }
+
+  // The engine answers the request event at once (events between the two worlds are
+  // delivered synchronously), so the copy still happens inside the click.
+  function copyTimingReport() {
+    const button = panelRoot?.querySelector(".tm-copy");
+    const id = `tm-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    let report = null;
+    const onResult = (event) => {
+      try {
+        const message = JSON.parse(event.detail);
+        if (message.id === id) report = message.report;
+      } catch (_error) {}
+    };
+    document.addEventListener("biliweaver:timing-report-result", onResult);
+    document.dispatchEvent(new CustomEvent("biliweaver:timing-report", { detail: JSON.stringify({ id }) }));
+    document.removeEventListener("biliweaver:timing-report-result", onResult);
+    const flash = (key) => {
+      if (!button) return;
+      button.textContent = t(key);
+      setTimeout(() => { button.textContent = t("copyReport"); }, 1600);
+    };
+    if (!report) return flash("copyFailed");
+    const text = JSON.stringify(report, null, 2);
+    navigator.clipboard.writeText(text).then(() => flash("copied"), () => flash("copyFailed"));
+  }
+
   function formatBytes(value) {
     const units = ["B", "KB", "MB", "GB"];
     let number = Number(value) || 0;
@@ -704,6 +813,7 @@
   function renderStats() {
     if (!panelRoot) return;
     renderNotices();
+    renderTiming();
     const set = (name, text) => { const element = panelRoot.querySelector(`[data-stat=${name}]`); if (element) element.textContent = text; };
     set("speed", `${formatBytes(stats?.speedBps)}/s`);
     renderChart();
@@ -764,6 +874,7 @@
     });
     panelRoot.querySelector(".live-only").hidden = location.hostname !== "live.bilibili.com";
     panelRoot.querySelector(".video-only").hidden = location.hostname === "live.bilibili.com";
+    panelRoot.querySelector(".dev-only").hidden = !settings.devTools;
     panelRoot.querySelector("[data-current=language]").textContent = settings.language === "auto" ? t("langAuto") : I18n.NAMES[settings.language];
     panelRoot.querySelectorAll("[data-language]").forEach((button) => button.setAttribute("aria-checked", String(settings.language === button.dataset.language)));
     renderStats();

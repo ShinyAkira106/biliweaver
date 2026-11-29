@@ -750,6 +750,102 @@ test("turning off live P2P hides WebRTC and says so in the play info", async () 
   assert.equal(context.RTCPeerConnection, original);
 });
 
+const timingReport = () => {
+  let report;
+  const listener = (event) => { report = JSON.parse(event.detail).report; };
+  context.document.addEventListener("biliweaver:timing-report-result", listener);
+  context.document.dispatchEvent(new CustomEvent("biliweaver:timing-report", { detail: JSON.stringify({ id: "t" }) }));
+  context.document.removeEventListener("biliweaver:timing-report-result", listener);
+  return report;
+};
+
+test("developer timing records nothing while its switch is off", async () => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn(healthy());
+  setSettings({ prefetch: false });
+  bw.timing.reset();
+  await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-1048575" } }));
+  bw.timing.video("seeking", 1000);
+  bw.timing.video("seeked", 1500);
+  assert.equal(bw.timing.summary(), null);
+  assert.equal(timingReport(), null);
+  setSettings({ devTools: true });
+  assert.equal(bw.timing.summary().samples, 0, "nothing was kept from before");
+  setSettings({});
+});
+
+test("developer timing measures startup, seeks, stalls, player requests and pieces", async () => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn(healthy());
+  setSettings({ prefetch: false, devTools: true });
+  bw.timing.reset();
+  await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-1048575" } }));
+  bw.timing.video("play", 1000);
+  bw.timing.video("playing", 1840);
+  bw.timing.video("seeking", 5000);
+  bw.timing.video("seeked", 5620);
+  bw.timing.video("waiting", 7000);
+  bw.timing.video("playing", 7300);
+  setSettings({ prefetch: false, devTools: true, enabled: false });
+  bw.timing.video("seeking", 9000);
+  bw.timing.video("seeked", 11000);
+  setSettings({ prefetch: false, devTools: true });
+  const summary = bw.timing.summary();
+  assert.equal(summary.startupMs, 840, "from play to the first frame");
+  assert.equal(summary.seek.count, 1);
+  assert.equal(summary.seek.p50, 620);
+  assert.equal(summary.seekOff.p50, 2000, "a seek with acceleration off is kept apart");
+  assert.equal(summary.stall.count, 1);
+  assert.equal(summary.stall.totalMs, 300);
+  assert.equal(summary.request.count, 1);
+  assert.equal(summary.firstByteUrgent.count, 1, "the first request for a file is a startup request");
+  assert.ok(summary.firstByte.p50 <= summary.request.p50);
+  assert.ok(summary.piece.count >= 2, JSON.stringify(summary.piece));
+  assert.ok(summary.queue.urgent.count >= 1);
+  const report = timingReport();
+  assert.equal(report.report, "Biliweaver timing");
+  assert.ok(report.recent.piece.every((piece) => typeof piece.host === "string" && piece.host.length > 0));
+  const text = JSON.stringify(report);
+  for (const secret of ["upgcxcode", "upsig", "deadline", "56789"]) assert.ok(!text.includes(secret), `the report holds no address parts: ${secret}`);
+  bw.timing.reset();
+  assert.equal(bw.timing.summary().samples, 0);
+  setSettings({});
+});
+
+test("developer timing counts resumed pieces and live races", async () => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn({ "upos-sz-mirrorcos.bilivideo.com": { cutAfter: 300 * 1024 }, "upos-sz-mirrorali.bilivideo.com": {} });
+  setSettings({ prefetch: false, cdn: "original", threads: 2, devTools: true });
+  bw.timing.reset();
+  bw.vod.scan(playurlAnswer);
+  bw.hosts.success("upos-sz-mirrorcos.bilivideo.com", 10 * 1024 * 1024, 100);
+  bw.hosts.success("upos-sz-mirrorali.bilivideo.com", 1024 * 1024, 100);
+  bw.hosts.failure("cn-backup-01.bilivideo.com", "test");
+  bw.transfer._files.set(bw.util.fileKey(mediaUrl), { key: bw.util.fileKey(mediaUrl), total: FILE_SIZE, contentType: "video/mp4", entries: [], lastUse: Date.now(), lastEnd: 1048575 });
+  await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=1048576-1572863" } }));
+  let summary = bw.timing.summary();
+  assert.equal(summary.piece.resumed, 1);
+  const piece = timingReport().recent.piece[0];
+  assert.equal(piece.attempts, 2);
+  assert.ok(piece.resumedBytes > 0);
+  assert.equal(piece.host, "upos-sz-mirrorali.bilivideo.com", "the host that finished it");
+
+  bw.hosts.reset();
+  resetCdn({ "live-a.example.com": { latency: 4000, size: 300000 }, "live-b.example.com": { size: 300000 } });
+  setSettings({ devTools: true });
+  bw.live.transformPlayInfo(livePlayInfo());
+  await bw.live.fetchSegment(`https://live-a.example.com${LIVE_PATH}200.m4s?sig=a`);
+  summary = bw.timing.summary();
+  assert.equal(summary.live.count, 1);
+  assert.equal(summary.live.raced, 1);
+  assert.equal(summary.live.backupWins, 1);
+  bw.hosts.reset();
+  setSettings({});
+});
+
 let failed = 0;
 for (const [name, fn] of tests) {
   const began = Date.now();

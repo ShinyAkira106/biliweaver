@@ -49,7 +49,8 @@
     badge: true,
     playerButton: true,
     language: "auto",
-    blockIntl: false
+    blockIntl: false,
+    devTools: false
   });
 
   const HOST_PATTERN = /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)+$/;
@@ -94,7 +95,8 @@
       badge: source.badge !== false,
       playerButton: source.playerButton !== false,
       language: ["auto", "zh-CN", "en", "ja"].includes(source.language) ? source.language : "auto",
-      blockIntl: source.blockIntl === true
+      blockIntl: source.blockIntl === true,
+      devTools: source.devTools === true
     };
   }
 

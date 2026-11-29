@@ -306,6 +306,7 @@
   const RACE_MAX_MS = 3000;
   let segmentMs = 0;
   function fetchSegment(url) {
+    const began = native.now();
     return new Promise((resolve, reject) => {
       const racers = [];
       let settled = false;
@@ -320,11 +321,19 @@
         for (const racer of racers) racer.abort();
         fn(value);
       };
-      const launch = (target, release) => {
+      const launch = (target, release, backup = false) => {
         const controller = new AbortController();
         racers.push(controller);
         loadSegment(target, controller.signal).then(
-          (result) => finish(resolve, result),
+          (result) => {
+            if (!settled) {
+              bw.timing.add("live", {
+                ms: Math.round(native.now() - began), bytes: result.bytes.byteLength,
+                raced: racers.length > 1, backupWon: backup, host: util.hostOf(target)
+              });
+            }
+            finish(resolve, result);
+          },
           (error) => {
             if (error?.name !== "AbortError") lastError = error;
             failures += 1;
@@ -341,7 +350,7 @@
         if (!release) return false;
         stats.counters.liveRaces += 1;
         bw.log("live race", url, "→", other.host);
-        launch(other.url, release);
+        launch(other.url, release, true);
         return true;
       };
       launch(url, null);
@@ -381,7 +390,10 @@
     const entry = segments.get(request.url);
     if (!entry || entry.used) return null;
     return async () => {
+      // Developer timing: how long the player waited for a segment loaded ahead for it.
+      const asked = native.now();
       const result = await entry.promise;
+      bw.timing.add("liveServe", { waitMs: Math.round(native.now() - asked), bytes: result.bytes.byteLength });
       entry.used = true;
       stats.counters.liveSegments += 1;
       stats.counters.acceleratedBytes += result.bytes.byteLength;

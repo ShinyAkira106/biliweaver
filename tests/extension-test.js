@@ -498,6 +498,53 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     await page.mouse.click(200, 200);
   });
 
+  await check("developer tools add a Timing page, and its report keeps addresses out", async () => {
+    const options = await context.newPage();
+    await worker.evaluate(() => chrome.storage.sync.set({ language: "en" }));
+    await options.goto(`chrome-extension://${extensionId}/options/options.html#developer`);
+    const toggle = options.locator("button.switch[aria-label='Developer tools']");
+    assert.equal(await toggle.getAttribute("aria-checked"), "false", "off by default");
+    await toggle.click();
+    await page.waitForFunction(() => window.__biliweaver.settings.devTools === true, null, { timeout: 3000 });
+    await options.close();
+    const timingRow = page.locator("#right .biliweaver-ctrl .nav-row[data-open='timing-view']");
+    try {
+      // A fresh range, timed now that the switch is on (the cache is emptied first, so the
+      // pieces really go out to the stub CDN).
+      await page.evaluate(async () => {
+        window.__biliweaver.transfer._files.clear();
+        const response = await fetch("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/11/22/33/33-1-30080.m4s?deadline=1&upsig=x&os=cosbv", { headers: { Range: "bytes=5242880-6291455" } });
+        await response.arrayBuffer();
+      });
+      await page.waitForFunction(() => document.querySelector(".biliweaver-ctrl") !== null);
+      await page.click("#right .biliweaver-ctrl");
+      await timingRow.waitFor({ state: "visible", timeout: 2000 });
+      await timingRow.click();
+      const list = page.locator("#right .biliweaver-ctrl .timing-view .tm-row");
+      await list.first().waitFor({ timeout: 4000 });
+      const text = await page.locator("#right .biliweaver-ctrl .timing-view").innerText();
+      assert.ok(/First byte/.test(text) && /Pieces/.test(text), text);
+      await page.screenshot({ path: path.join(process.env.SHOT_DIR || __dirname, "panel-timing.png"), clip: { x: 640, y: 40, width: 340, height: 560 } });
+      const report = await page.evaluate(() => {
+        let out = null;
+        const listener = (event) => { out = JSON.parse(event.detail).report; };
+        document.addEventListener("biliweaver:timing-report-result", listener);
+        document.dispatchEvent(new CustomEvent("biliweaver:timing-report", { detail: JSON.stringify({ id: "check" }) }));
+        document.removeEventListener("biliweaver:timing-report-result", listener);
+        return out;
+      });
+      assert.ok(report.summary.request.count >= 1 && report.summary.piece.count >= 1, JSON.stringify(report.summary));
+      const raw = JSON.stringify(report);
+      for (const secret of ["upgcxcode", "upsig", "deadline", "BV1test", await page.title()].filter(Boolean)) assert.ok(!raw.includes(secret), `report holds ${secret}`);
+    } finally {
+      await page.keyboard.press("Escape");
+      if (await page.locator("#right .biliweaver-ctrl .panel").isVisible()) await page.mouse.click(200, 200);
+      await worker.evaluate(() => chrome.storage.sync.set({ devTools: false, language: "auto" }));
+    }
+    await page.waitForFunction(() => window.__biliweaver.settings.devTools === false, null, { timeout: 3000 });
+    assert.equal(await page.evaluate(() => window.__biliweaver.timing.summary()), null, "switched off, nothing is kept or shown");
+  });
+
   await check("the settings page offers a newer release from GitHub", async () => {
     await context.route("https://api.github.com/repos/ShinyAkira106/biliweaver/releases**", (route) => route.fulfill({
       headers: { "content-type": "application/json", "access-control-allow-origin": "*" },

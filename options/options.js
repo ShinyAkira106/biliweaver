@@ -46,6 +46,9 @@ const SECTIONS = [
     { type: "import", title: "importTitle", desc: "importDesc" },
     { type: "diagnostics", title: "diagTitle", desc: "diagDesc" }
   ] },
+  { id: "developer", nav: "navDeveloper", rows: [
+    { key: "devTools", type: "switch", title: "devTools", desc: "devToolsDesc" }
+  ] },
   { id: "about", nav: "navAbout", rows: [{ type: "about" }] }
 ];
 
@@ -325,6 +328,7 @@ function collectDiagnostics() {
           resumedPieces: stats.resumedPieces,
           liveRaces: stats.liveRaces,
           protection: stats.protection || null,
+          timing: stats.timing || null,
           hosts: stats.hosts,
           recentErrors: (stats.recentErrors || []).map((error) => ({ ...error, at: new Date(error.at).toISOString() }))
         }));

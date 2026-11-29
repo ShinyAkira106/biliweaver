@@ -201,8 +201,15 @@
     const tried = new Set();
     let lastError = null;
     let head = null;
+    // For the developer timing: when the piece was asked for, how long it waited for a
+    // connection the first time, and which copy brought it in.
+    const began = native.now();
+    const priority = ref.priority;
+    let waitMs = null;
+    const meta = { hedged: false, backupWon: false, winner: "" };
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       const release = await slots.acquire(ref, signal);
+      if (waitMs === null) waitMs = native.now() - began;
       try {
         let candidate = hosts.pick(candidates, tried);
         if (!candidate) {
@@ -211,8 +218,13 @@
         }
         tried.add(candidate.host);
         const from = start + (head ? head.byteLength : 0);
-        const rest = await hedged(file, candidates, candidate, from, end, signal, tried, ref.priority === "urgent");
-        return head ? joinBytes(head, rest) : rest;
+        const rest = await hedged(file, candidates, candidate, from, end, signal, tried, ref.priority === "urgent", meta);
+        const data = head ? joinBytes(head, rest) : rest;
+        bw.timing.add("piece", {
+          ms: Math.round(native.now() - began), waitMs: Math.round(waitMs), bytes: data.byteLength, priority,
+          attempts: attempt + 1, hedged: meta.hedged, backupWon: meta.backupWon, resumedBytes: head ? head.byteLength : 0, host: meta.winner
+        });
+        return data;
       } catch (error) {
         if (signal?.aborted || error?.name === "AbortError") throw util.abortError();
         if (error?.status === 416 || error?.expired) throw error;
@@ -229,7 +241,7 @@
     throw lastError || new TransferError("no host could serve this range");
   }
 
-  function hedged(file, candidates, candidate, start, end, signal, tried, urgent = false) {
+  function hedged(file, candidates, candidate, start, end, signal, tried, urgent = false, meta = {}) {
     return new Promise((resolve, reject) => {
       const racers = [];
       let settled = false;
@@ -243,14 +255,17 @@
         for (const racer of racers) racer.controller.abort();
         fn(value);
       };
-      const launch = (choice, release) => {
+      const launch = (choice, release, backup = false) => {
         const controller = new AbortController();
         const onAbort = () => controller.abort();
         signal?.addEventListener("abort", onAbort, { once: true });
         const racer = { controller };
         racers.push(racer);
         requestPiece(file, choice, start, end, controller.signal).then(
-          (data) => finish(resolve, data),
+          (data) => {
+            if (!settled) Object.assign(meta, { winner: choice.host, backupWon: backup });
+            finish(resolve, data);
+          },
           (error) => {
             failures += 1;
             // Of the copies that broke off, the one that got furthest is kept.
@@ -278,7 +293,8 @@
         if (!release) return;
         tried.add(other.host);
         bw.log("hedge", file.key, start, end, candidate.host, "→", other.host);
-        launch(other, release);
+        meta.hedged = true;
+        launch(other, release, true);
       }, delay);
       signal?.addEventListener("abort", () => finish(reject, util.abortError()), { once: true });
     });
@@ -408,6 +424,7 @@
   // ---------------------------------------------------------------------------------
   async function fetchRange({ key, candidates, start, end = null, signal = null }) {
     if (!candidates?.length) throw new TransferError("no candidates");
+    const began = native.now();
     const file = fileState(key);
     const used = [];
     // Let go of every entry this request holds. On abort, pieces nobody else waits for stop
@@ -470,6 +487,13 @@
     stats.counters.acceleratedRequests += 1;
 
     const cleanup = () => releaseAll(false);
+    // Developer timing: how long the player waited for the first bytes and for all of them.
+    const fromCache = pieces.every((piece) => piece.entry.done);
+    let firstByteMs = null;
+    const timed = () => bw.timing.add("request", {
+      ms: Math.round(native.now() - began), firstByteMs: Math.round(firstByteMs ?? native.now() - began),
+      bytes: last - start + 1, priority, fromCache, pieces: pieces.length
+    });
     const slice = async (piece) => {
       const data = await piece.entry.promise;
       return data.subarray(piece.from, piece.from + piece.length);
@@ -481,10 +505,12 @@
         try {
           if (index >= pieces.length) {
             cleanup();
+            timed();
             controller.close();
             return;
           }
           const part = await slice(pieces[index]);
+          if (firstByteMs === null) firstByteMs = native.now() - began;
           index += 1;
           stats.counters.acceleratedBytes += part.byteLength;
           controller.enqueue(part);

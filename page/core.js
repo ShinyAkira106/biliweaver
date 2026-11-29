@@ -288,6 +288,7 @@
         guard.pausedReason = String(reason || "").slice(0, 120);
         guard.failures = [];
         bw.recordError("paused", "", guard.pausedReason);
+        bw.timing?.note("paused", {});
       }
     },
     success() {
@@ -318,6 +319,7 @@
         // Threads added on their own go first, and none are added again for a while.
         guard.auto = { ...freshAuto(), holdUntil: now + AUTO_HOLD_MS };
         bw.recordError("throttled", host, `HTTP ${status}; threads lowered to ${guard.threadLimit}`);
+        bw.timing?.note("throttled", { host, status, threads: guard.threadLimit });
       }
     },
     threads() {
@@ -356,17 +358,20 @@
         auto.trial = null;
         if (speed >= trial.speed * AUTO_GAIN) {
           bw.log("auto threads kept", current);
+          bw.timing?.note("autoKept", { threads: current, speedBps: Math.round(speed) });
           return;
         }
         auto.target = trial.from > base ? trial.from : 0;
         auto.holdUntil = now + AUTO_HOLD_MS;
         bw.log("auto threads undone", trial.from);
+        bw.timing?.note("autoUndone", { threads: Math.max(base, trial.from), speedBps: Math.round(speed) });
         return;
       }
       if (busyShare >= 0.6 && now >= auto.holdUntil && current < cap && speed > 0) {
         auto.trial = { from: current, speed };
         auto.target = stepAbove(current, cap);
         bw.log("auto threads try", auto.target);
+        bw.timing?.note("autoTry", { threads: auto.target, speedBps: Math.round(speed) });
         return;
       }
       if (busyShare < 0.2 && auto.target > base) {
@@ -435,11 +440,12 @@
       return Number.isFinite(time) ? time : null;
     }
   };
-  for (const type of ["play", "playing", "pause", "ended", "loadedmetadata", "seeking"]) {
+  for (const type of ["play", "playing", "pause", "ended", "loadedmetadata", "seeking", "seeked", "waiting"]) {
     root.document?.addEventListener(type, (event) => {
       if (event.target?.tagName !== "VIDEO") return;
       lastVideo = event.target;
       if (type === "play" || type === "playing" || type === "pause" || type === "ended") bw.media.update(type === "pause" || type === "ended");
+      bw.timing?.video(type);
     }, true);
   }
 
@@ -525,6 +531,152 @@
     }
   };
 
+  // ---------------------------------------------------------------------------------
+  // Timing, for the developer tools. How long the viewer waited (startup, seeks, stalls)
+  // and how long the engine's own steps took (player requests, pieces, queue, live
+  // segments). Kept only while "Developer tools" is on, in small rings of the latest
+  // samples. Host names only, never addresses, titles or video ids.
+  // ---------------------------------------------------------------------------------
+  const TIMING_KEEP = 200;
+  const TIMING_RECENT = 50;
+  const rings = new Map();
+  const timingEvents = [];
+  const watch = { playAt: null, startupDone: false, seekAt: null, waitAt: null };
+  let timingSince = Date.now();
+  const timingOn = () => bw.settings.devTools === true;
+  const whole = (value) => Math.round(Number(value) || 0);
+  const ringOf = (kind) => rings.get(kind) || [];
+  // count, median, 90th percentile and maximum of some numbers.
+  function spread(values) {
+    const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+    if (!sorted.length) return { count: 0 };
+    const at = (share) => sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))];
+    return { count: sorted.length, p50: whole(at(0.5)), p90: whole(at(0.9)), max: whole(sorted[sorted.length - 1]) };
+  }
+  const accelerating = () => bw.settings.enabled && !bw.guard.paused();
+
+  bw.timing = {
+    on: timingOn,
+    add(kind, sample) {
+      if (!timingOn()) return;
+      let ring = rings.get(kind);
+      if (!ring) {
+        ring = [];
+        rings.set(kind, ring);
+      }
+      ring.push({ at: Date.now(), ...sample });
+      if (ring.length > TIMING_KEEP) ring.shift();
+    },
+    note(type, detail) {
+      if (!timingOn()) return;
+      timingEvents.push({ at: Date.now(), type, ...detail });
+      if (timingEvents.length > TIMING_RECENT) timingEvents.shift();
+    },
+    // Video element events, with the time in milliseconds since the page started loading.
+    // Startup runs from the first "play" (or the page start) to the first frame; a seek
+    // from "seeking" to "seeked"; a stall from "waiting" to "playing" outside a seek. Each
+    // sample says whether acceleration was on, so the same page can be measured both ways.
+    video(type, now = native.now()) {
+      // Startup is followed even with the switch off, so turning it on later never
+      // mistakes the next "playing" (after a pause) for the start of the video.
+      if (!timingOn()) {
+        if (type === "play" && watch.playAt === null) watch.playAt = now;
+        if (type === "playing") watch.startupDone = true;
+        return;
+      }
+      const accelerated = accelerating();
+      if (type === "play" && watch.playAt === null) watch.playAt = now;
+      else if (type === "seeking") {
+        watch.seekAt = now;
+        watch.waitAt = null;
+      } else if (type === "seeked" && watch.seekAt !== null) {
+        bw.timing.add("seek", { ms: whole(now - watch.seekAt), accelerated });
+        watch.seekAt = null;
+      } else if (type === "waiting" && watch.seekAt === null && watch.startupDone) watch.waitAt = now;
+      else if (type === "playing") {
+        if (!watch.startupDone) {
+          watch.startupDone = true;
+          bw.timing.add("startup", { ms: whole(now - (watch.playAt ?? 0)), fromPageMs: whole(now), accelerated });
+        } else if (watch.waitAt !== null) {
+          bw.timing.add("stall", { ms: whole(now - watch.waitAt), accelerated });
+          watch.waitAt = null;
+        }
+      }
+    },
+    // The short form that travels with the stats once a second.
+    summary() {
+      if (!timingOn()) return null;
+      const on = (kind) => ringOf(kind).filter((item) => item.accelerated !== false);
+      const off = (kind) => ringOf(kind).filter((item) => item.accelerated === false);
+      const ms = (items, key = "ms") => items.map((item) => item[key]);
+      const stalls = (items) => ({ ...spread(ms(items)), totalMs: whole(items.reduce((sum, item) => sum + item.ms, 0)) });
+      const pieces = ringOf("piece");
+      const live = ringOf("live");
+      const startup = ringOf("startup").slice(-1)[0] || null;
+      const requests = ringOf("request");
+      return {
+        since: timingSince,
+        samples: [...rings.values()].reduce((sum, ring) => sum + ring.length, 0),
+        startupMs: startup ? startup.ms : null,
+        startupAccelerated: startup ? startup.accelerated : null,
+        seek: spread(ms(on("seek"))),
+        seekOff: spread(ms(off("seek"))),
+        stall: stalls(on("stall")),
+        stallOff: stalls(off("stall")),
+        firstByte: spread(ms(requests, "firstByteMs")),
+        firstByteUrgent: spread(ms(requests.filter((item) => item.priority === "urgent"), "firstByteMs")),
+        request: spread(ms(requests)),
+        piece: {
+          ...spread(ms(pieces)),
+          hedged: pieces.filter((item) => item.hedged).length,
+          backupWins: pieces.filter((item) => item.backupWon).length,
+          resumed: pieces.filter((item) => item.resumedBytes > 0).length,
+          retried: pieces.filter((item) => item.attempts > 1).length
+        },
+        queue: {
+          urgent: spread(ms(pieces.filter((item) => item.priority === "urgent"), "waitMs")),
+          high: spread(ms(pieces.filter((item) => item.priority === "high"), "waitMs")),
+          low: spread(ms(pieces.filter((item) => item.priority === "low"), "waitMs"))
+        },
+        live: { ...spread(ms(live)), raced: live.filter((item) => item.raced).length, backupWins: live.filter((item) => item.backupWon).length },
+        liveWait: spread(ms(ringOf("liveServe"), "waitMs")),
+        events: timingEvents.length
+      };
+    },
+    // The full form for "Copy report": the summary, the latest samples of each kind and the
+    // protection and thread steps, with the settings that shape them.
+    report() {
+      const recent = {};
+      for (const [kind, ring] of rings) recent[kind] = ring.slice(-TIMING_RECENT).map((item) => ({ ...item, at: new Date(item.at).toISOString() }));
+      const s = bw.settings;
+      return {
+        report: "Biliweaver timing",
+        version: bw.version,
+        generatedAt: new Date().toISOString(),
+        page: root.location?.hostname === "live.bilibili.com" ? "live" : "video",
+        settings: { enabled: s.enabled, threads: s.threads, autoThreads: s.autoThreads, chunkKB: s.chunkKB, prefetch: s.prefetch, bufferSeconds: s.bufferSeconds, secondaryBuffer: s.secondaryBuffer, cdn: s.cdn, avoidPcdn: s.avoidPcdn, audio: s.audio, liveRace: s.liveRace, preferHls: s.preferHls },
+        summary: bw.timing.summary(),
+        protection: bw.guard.snapshot(),
+        hosts: bw.hosts.snapshot().map(({ host, speedKBps, requests, errors, cooling }) => ({ host, speedKBps, requests, errors, cooling })),
+        counters: { ...counters },
+        recent,
+        events: timingEvents.map((item) => ({ ...item, at: new Date(item.at).toISOString() }))
+      };
+    },
+    reset() {
+      rings.clear();
+      timingEvents.length = 0;
+      timingSince = Date.now();
+      Object.assign(watch, { seekAt: null, waitAt: null });
+    }
+  };
+  root.document?.addEventListener("biliweaver:timing-report", (event) => {
+    let id = "";
+    try { id = String(JSON.parse(event.detail).id || ""); } catch (_error) { return; }
+    root.document.dispatchEvent(new CustomEvent("biliweaver:timing-report-result", { detail: JSON.stringify({ id, report: timingOn() ? bw.timing.report() : null }) }));
+  });
+  root.document?.addEventListener("biliweaver:timing-reset", () => bw.timing.reset());
+
   let lastSent = "";
   let lastSentAt = 0;
   setInterval(() => {
@@ -540,7 +692,8 @@
       hosts: bw.hosts.snapshot(),
       recentErrors: bw.recentErrors(),
       protection: bw.guard.snapshot(),
-      memory: bw.transfer?.memorySnapshot?.() || null
+      memory: bw.transfer?.memorySnapshot?.() || null,
+      timing: bw.timing.summary()
     };
     const text = JSON.stringify(snapshot);
     // Unchanged stats still go out every few seconds, so the service worker knows the

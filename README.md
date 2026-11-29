@@ -210,6 +210,14 @@ Experimental and off by default. When downloads keep waiting in line, one more s
 
 「ライブを複数ホストで競争」は既定でオンです。HLS セグメントがいつもより遅いか失敗したとき、同じ配信の別ホストからすぐにもう 1 つ取得し、先に終わった方を使います。「ライブの P2P をオフ」は実験的な機能で、既定ではオフです。オンにすると、ライブプレーヤーは他の視聴者とデータをやり取りせず CDN からだけ取得します。アップロード帯域を節約し、P2P の相手の入れ替わりによる途切れを避けます。配信ページを再読み込みすると有効になります。
 
+### 开发者工具 / Developer tools / 開発者ツール
+
+默认关闭，在设置页“开发者”里打开。打开后，Biliweaver 会记录真实播放时的耗时：从点播放到出第一帧、拖动后多久出画面、卡顿的次数和总时长、播放器等第一批数据要多久、每个分片花的时间（包括备份副本和断点续传），以及直播分片的时间。加速关闭时也会记录画面相关的耗时，所以同一个页面开、关各测一次就能对比。播放器面板里会多出“耗时”一页，显示中位数、p90 和次数，可以一键复制完整报告；导出的诊断信息里也会带上这些数据。只记录主机名，不记录视频地址和标题。提交 [Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) 时附上报告，能帮助判断加速在你的网络上效果如何。
+
+Off by default; switch it on under Developer in the settings. Biliweaver then records how long real playback takes: from pressing play to the first frame, from a seek to the picture, how many stalls and for how long in total, how long the player waits for its first bytes, how long each piece takes (backup copies and resumed pieces included), and how long live segments take. Picture timings are recorded with acceleration off too, so the same page can be measured both ways. The player panel gains a Timing page with the median, p90 and count, and a button that copies the full report; exported diagnostics include the numbers as well. Only host names are kept, never video addresses or titles. Attaching the report to an [issue](https://github.com/ShinyAkira106/biliweaver/issues/new) helps show how well acceleration works on your network.
+
+既定ではオフで、設定画面の「開発者」でオンにできます。オンにすると、Biliweaver は実際の再生にかかった時間を記録します：再生を押してから最初の映像まで、シーク後に映像が出るまで、停止の回数と合計時間、プレーヤーが最初のデータを待つ時間、各分割の時間（予備の取得や途中からの再開を含む）、ライブセグメントの時間です。映像に関する時間は高速化がオフのときも記録するので、同じページでオンとオフを比べられます。プレーヤーパネルに「所要時間」ページが加わり、中央値、p90、回数を表示し、完全なレポートをワンクリックでコピーできます。エクスポートする診断情報にも含まれます。記録するのはホスト名だけで、動画アドレスやタイトルは記録しません。[Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) にレポートを添えていただくと、お使いの回線での効果を判断する助けになります。
+
 ## 工作原理 / How it works
 
 <p align="center">

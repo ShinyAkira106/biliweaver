@@ -4,6 +4,12 @@
 
 Full notes for every version (Chinese, English and Japanese) are on the [Releases](https://github.com/ShinyAkira106/biliweaver/releases) page; this file is the short summary.
 
+## 未发布 / Unreleased
+
+**开发者工具**：默认关闭。打开后记录真实播放的耗时（起播、拖动、卡顿、首字节、分片、直播分片），在播放器面板的“耗时”页查看和复制报告，导出的诊断信息里也会带上。
+
+**Developer tools**: off by default. When on, real playback timings are recorded (startup, seeks, stalls, first bytes, pieces, live segments), shown and copied from the Timing page in the player panel, and included in exported diagnostics.
+
 ## 1.8.0
 
 **起播优先**：刚打开视频或者拖动进度条之后的第一段请求排在所有下载前面，按更小的分片下载，并留一个线程给慢分片的备份，第一帧出来得更快。
