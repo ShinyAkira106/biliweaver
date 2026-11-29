@@ -775,6 +775,17 @@ test("developer timing records nothing while its switch is off", async () => {
   setSettings({});
 });
 
+test("developer timing reads its own clock when the caller gives no time", async () => {
+  await fresh();
+  setSettings({ prefetch: false, devTools: true });
+  bw.timing.reset();
+  bw.timing.video("seeking");
+  bw.timing.video("seeked");
+  assert.equal(bw.timing.summary().seek.count, 1);
+  assert.ok(bw.timing.summary().seek.p50 >= 0);
+  setSettings({});
+});
+
 test("developer timing measures startup, seeks, stalls, player requests and pieces", async () => {
   await fresh();
   bw.guard.reset();

@@ -576,7 +576,7 @@
     // Startup runs from the first "play" (or the page start) to the first frame; a seek
     // from "seeking" to "seeked"; a stall from "waiting" to "playing" outside a seek. Each
     // sample says whether acceleration was on, so the same page can be measured both ways.
-    video(type, now = native.now()) {
+    video(type, now = bw.native.now()) {
       // Startup is followed even with the switch off, so turning it on later never
       // mistakes the next "playing" (after a pause) for the start of the video.
       if (!timingOn()) {

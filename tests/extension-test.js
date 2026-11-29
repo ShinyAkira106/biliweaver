@@ -516,6 +516,18 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
         const response = await fetch("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/11/22/33/33-1-30080.m4s?deadline=1&upsig=x&os=cosbv", { headers: { Range: "bytes=5242880-6291455" } });
         await response.arrayBuffer();
       });
+      // Real video element events go through the page listener and its own clock (this
+      // path once threw on every event because the clock was looked up under a wrong name).
+      const seeks = await page.evaluate(async () => {
+        const video = document.createElement("video");
+        document.body.append(video);
+        video.dispatchEvent(new Event("seeking"));
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        video.dispatchEvent(new Event("seeked"));
+        video.remove();
+        return window.__biliweaver.timing.summary().seek.count;
+      });
+      assert.equal(seeks, 1, "a seek on a real video element is timed");
       await page.waitForFunction(() => document.querySelector(".biliweaver-ctrl") !== null);
       await page.click("#right .biliweaver-ctrl");
       await timingRow.waitFor({ state: "visible", timeout: 2000 });
