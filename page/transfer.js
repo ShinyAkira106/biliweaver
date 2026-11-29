@@ -31,6 +31,10 @@
   // fast hosts (fewer requests), smaller on slow ones (less is lost when one breaks).
   const PREFETCH_PIECE_MS = 2000;
   const MAX_PREFETCH_PIECE = 4 * MB;
+  // Right after the video starts or seeks, prefetch loads only a short stretch, so the
+  // player's own next requests are not stuck behind a whole buffer's worth of pieces; the
+  // rest follows a few seconds later. Tests change these numbers.
+  const ramp = { ms: 4000, seconds: 10 };
   const align = (bytes) => Math.ceil(bytes / 16384) * 16384;
 
   // The smallest piece one request may be cut into.
@@ -206,7 +210,7 @@
     const began = native.now();
     const priority = ref.priority;
     let waitMs = null;
-    const meta = { hedged: false, backupWon: false, winner: "" };
+    const meta = { hedged: false, backupWon: false, winner: "", ref };
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       const release = await slots.acquire(ref, signal);
       if (waitMs === null) waitMs = native.now() - began;
@@ -289,7 +293,7 @@
         if (settled) return;
         const other = hosts.pick(candidates, new Set([...tried]));
         if (!other) return;
-        const release = slots.tryAcquire();
+        const release = slots.tryAcquire(meta.ref?.priority);
         if (!release) return;
         tried.add(other.host);
         bw.log("hedge", file.key, start, end, candidate.host, "→", other.host);
@@ -401,7 +405,11 @@
   // already on the way. Stops at the file end and at the buffer length setting.
   function prefetchAfter(file, candidates, start, end, requested) {
     if (file.total === null) return;
-    const ahead = prefetchWindow(file, end, requested);
+    let ahead = prefetchWindow(file, end, requested);
+    if (file.rampUntil && Date.now() < file.rampUntil) {
+      const rate = bw.media.bytesPerSecond(file.key, file.total);
+      ahead = Math.min(ahead, rate > 0 ? Math.max(MB, ramp.seconds * rate) : 2 * MB);
+    }
     dropStalePrefetch(file, start, end + ahead);
     if (!bw.settings.prefetch || bw.media.prefetchHeld()) return;
     let position = end + 1;
@@ -483,6 +491,18 @@
     const covered = pieces.reduce((sum, piece) => sum + Math.min(piece.length, piece.entry.end - piece.entry.start + 1 - piece.from), 0);
     if (start + covered <= last) pieces = pieces.concat(adopt(plan(file, candidates, start + covered, last, priority)));
     file.lastEnd = last;
+    file.lastStart = start;
+    if (priority === "urgent" && ramp.ms > 0) {
+      file.rampUntil = Date.now() + ramp.ms;
+      clearTimeout(file.rampTimer);
+      // When the short stretch is over, load the rest past the player's latest request
+      // (a later seek starts its own short stretch and replaces this timer).
+      file.rampTimer = setTimeout(() => {
+        file.rampUntil = 0;
+        if (files.get(file.key) !== file) return;
+        prefetchAfter(file, candidates, file.lastStart, file.lastEnd, file.lastEnd - file.lastStart + 1);
+      }, ramp.ms);
+    }
     prefetchAfter(file, candidates, start, last, last - start + 1);
     stats.counters.acceleratedRequests += 1;
 
@@ -568,6 +588,7 @@
     _files: files,
     cacheSize: () => cachedBytes,
     cacheBudget: budget,
-    prefetchWindow
+    prefetchWindow,
+    ramp
   });
 })(globalThis);

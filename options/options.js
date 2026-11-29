@@ -31,6 +31,7 @@ const SECTIONS = [
   ] },
   { id: "cdn", nav: "navCdn", rows: [
     { key: "cdn", type: "select", title: "cdn", desc: "cdnDesc", options: () => [["auto", I18n.t(lang, "cdnAutoLong")], ["mainland", I18n.t(lang, "cdnMainlandLong")], ["overseas", I18n.t(lang, "cdnOverseasLong")], ["original", I18n.t(lang, "cdnOriginalLong")], ["custom", I18n.t(lang, "cdnCustom")]] },
+    { key: "rememberHosts", type: "switch", title: "rememberHosts", desc: "rememberHostsDesc" },
     { key: "customHosts", type: "hosts", title: "customHosts", desc: "customHostsDesc" },
     { type: "mirrors", title: "mirrorsTitle", desc: "mirrorsDesc" }
   ] },

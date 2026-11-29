@@ -417,6 +417,10 @@
       <div class="view timing-view" hidden>
         <div class="sub-head"><button class="back" data-i18n-aria="timing"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button><span data-i18n="timing"></span></div>
         <div class="tm-list" data-tm="list"></div>
+        <div class="tm-compare">
+          <span class="note marquee"><span data-tm="compare-note"></span></span>
+          <button class="more tm-run" data-i18n="compareSeeks"></button>
+        </div>
         <div class="foot">
           <span class="note marquee"><span data-i18n="timingHint"></span></span>
           <button class="more tm-clear" data-i18n="clearTiming"></button>
@@ -515,6 +519,9 @@
     .tm-row .num{color:#fff;white-space:nowrap}
     .tm-row.sub{padding-left:10px;color:hsla(0,0%,100%,.45)}
     .tm-row.sub .num{color:hsla(0,0%,100%,.75)}
+    .tm-compare{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid hsla(0,0%,100%,.12)}
+    .tm-compare[hidden]{display:none}
+    .tm-run[disabled]{opacity:.5;cursor:default}
     .tm-empty{font-size:12px;color:hsla(0,0%,100%,.55);padding:6px 0}
     @keyframes slide{from{opacity:.4;transform:translateX(-8px)}to{opacity:1;transform:none}}
     @keyframes slide-in{from{opacity:.4;transform:translateX(8px)}to{opacity:1;transform:none}}
@@ -576,6 +583,7 @@
     root.querySelectorAll(".back").forEach((back) => back.addEventListener("click", () => showView("main-view")));
     root.querySelector(".st-run").addEventListener("click", () => runSelfTest());
     root.querySelector(".tm-copy").addEventListener("click", () => copyTimingReport());
+    root.querySelector(".tm-run").addEventListener("click", () => runCompare());
     root.querySelector(".tm-clear").addEventListener("click", () => {
       document.dispatchEvent(new CustomEvent("biliweaver:timing-reset"));
       if (stats) stats.timing = null;
@@ -694,8 +702,15 @@
     if (!list || panelRoot.querySelector(".timing-view").hidden) return;
     const rows = [];
     const add = (key, value, sub = false) => { if (value) rows.push([key, value, sub]); };
+    const live = location.hostname === "live.bilibili.com";
+    renderCompare(live);
+    const compared = compareState.result;
+    if (!live && compared?.ok) {
+      add("compareOn", `${formatMs(compared.on.p50)} · ${compared.on.count}`);
+      add("compareOff", `${formatMs(compared.off.p50)} · ${compared.off.count}`);
+      if (compared.faster) add("compareFaster", `${compared.faster}×`, true);
+    }
     if (timing) {
-      const live = location.hostname === "live.bilibili.com";
       if (timing.startupMs != null) add(timing.startupAccelerated === false ? "timingStartupOff" : "timingStartup", formatMs(timing.startupMs));
       if (!live) {
         add("timingSeek", spreadText(timing.seek));
@@ -738,6 +753,48 @@
       row.append(name, num);
       return row;
     }));
+  }
+
+  // Seek comparison: the engine jumps through the video with and without acceleration.
+  const compareState = { running: false, result: null, id: "", done: 0, total: 0 };
+  document.addEventListener("biliweaver:compare-progress", (event) => {
+    let message = null;
+    try { message = JSON.parse(event.detail); } catch (_error) { return; }
+    if (!message || message.id !== compareState.id) return;
+    compareState.done = message.done;
+    compareState.total = message.total;
+    renderTiming();
+  });
+  document.addEventListener("biliweaver:compare-result", (event) => {
+    let message = null;
+    try { message = JSON.parse(event.detail); } catch (_error) { return; }
+    if (!message || message.id !== compareState.id) return;
+    compareState.running = false;
+    compareState.result = message.result;
+    renderTiming();
+  });
+  function runCompare() {
+    if (compareState.running) return;
+    Object.assign(compareState, { running: true, result: null, done: 0, total: 0, id: `cmp-${Date.now()}-${Math.random().toString(36).slice(2)}` });
+    renderTiming();
+    document.dispatchEvent(new CustomEvent("biliweaver:compare", { detail: JSON.stringify({ id: compareState.id }) }));
+  }
+  function renderCompare(live) {
+    const box = panelRoot.querySelector(".tm-compare");
+    if (!box) return;
+    box.hidden = live;
+    const button = box.querySelector(".tm-run");
+    const note = box.querySelector("[data-tm=compare-note]");
+    button.disabled = compareState.running;
+    const result = compareState.result;
+    let text = t("compareHint");
+    if (compareState.running) {
+      text = compareState.total ? t("compareRunning").replace("{done}", String(compareState.done)).replace("{total}", String(compareState.total)) : t("compareStarting");
+    } else if (result && !result.ok) {
+      const key = { tooShort: "compareTooShort", noVideo: "compareNoVideo", disabled: "compareDisabled", paused: "comparePaused", timeout: "compareTimeout" }[result.reason] || "compareError";
+      text = t(key).replace("{n}", String(result.minutes || ""));
+    }
+    if (note.textContent !== text) note.textContent = text;
   }
 
   // The engine answers the request event at once (events between the two worlds are

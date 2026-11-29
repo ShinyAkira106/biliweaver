@@ -188,11 +188,11 @@ The extension doesn't update itself, so each time the full settings page opens i
 
 ### 起播优先和断点续传 / Startup first and resuming pieces / 再生開始の優先と途中からの再開
 
-刚打开视频或者拖动进度条之后，播放器等的那一段会排在所有下载前面，按更小的分片下载，还会留一个线程，给慢的分片马上在另一台主机上补一份。分片下载到一半断开时，已经收到的部分会保留，重试只下载剩下的部分。被限流降低线程数以后，一段请求只切成当前能同时下载的份数；提前下载的分片在快的主机上更大、在慢的主机上更小。
+刚打开视频或者拖动进度条之后，播放器等的那一段会排在所有下载前面，按更小的分片下载，还会留一个线程，给慢的分片马上在另一台主机上补一份。分片下载到一半断开时，已经收到的部分会保留，重试只下载剩下的部分。被限流降低线程数以后，一段请求只切成当前能同时下载的份数；提前下载的分片在快的主机上更大、在慢的主机上更小。提前下载永远不会占满所有连接，总会留一个给播放器正在等的请求；刚打开或拖动之后，提前下载先只补大约 10 秒，几秒后再补满预缓冲时长，这样播放器接下来的请求不会排在一大批分片后面。
 
-Right after a video opens or seeks, the part the player is waiting for goes ahead of every other download, in smaller pieces, with one thread kept free so a slow piece gets a backup copy on another host at once. When a piece breaks off halfway, the bytes already received are kept and the retry fetches only the rest. After rate limiting lowers the threads, a request is cut into only as many pieces as can download at once, and pieces loaded ahead are larger on fast hosts and smaller on slow ones.
+Right after a video opens or seeks, the part the player is waiting for goes ahead of every other download, in smaller pieces, with one thread kept free so a slow piece gets a backup copy on another host at once. When a piece breaks off halfway, the bytes already received are kept and the retry fetches only the rest. After rate limiting lowers the threads, a request is cut into only as many pieces as can download at once, and pieces loaded ahead are larger on fast hosts and smaller on slow ones. Prefetch never takes every connection: one is always kept for whatever the player is waiting on. Right after a video opens or seeks, prefetch first loads only about 10 seconds and fills the rest of the buffer a few seconds later, so the player's next requests are not stuck behind a large batch of pieces.
 
-動画を開いた直後やシークした直後は、プレーヤーが待っている部分を他のどのダウンロードよりも先に、小さめの分割で取得します。スレッドを 1 つ空けておき、遅い分割はすぐに別のホストで予備を取得します。分割が途中で切れた場合は受信済みの部分を残し、再試行では残りだけを取得します。レート制限でスレッドが減ったときは同時に取得できる数だけに分割し、先読みの分割は速いホストでは大きく、遅いホストでは小さくします。
+動画を開いた直後やシークした直後は、プレーヤーが待っている部分を他のどのダウンロードよりも先に、小さめの分割で取得します。スレッドを 1 つ空けておき、遅い分割はすぐに別のホストで予備を取得します。分割が途中で切れた場合は受信済みの部分を残し、再試行では残りだけを取得します。レート制限でスレッドが減ったときは同時に取得できる数だけに分割し、先読みの分割は速いホストでは大きく、遅いホストでは小さくします。先読みがすべての接続を使うことはなく、プレーヤーが待っているリクエストのために常に 1 つ空けておきます。開いた直後やシーク直後の先読みは、まず約 10 秒分だけ取得し、数秒後に先読みの長さいっぱいまで取得するので、プレーヤーの次のリクエストが大量の分割の後ろで待たされません。
 
 ### 自动增加线程 / Add threads automatically / スレッドを自動で増やす
 
@@ -210,13 +210,27 @@ Experimental and off by default. When downloads keep waiting in line, one more s
 
 「ライブを複数ホストで競争」は既定でオンです。HLS セグメントがいつもより遅いか失敗したとき、同じ配信の別ホストからすぐにもう 1 つ取得し、先に終わった方を使います。「ライブの P2P をオフ」は実験的な機能で、既定ではオフです。オンにすると、ライブプレーヤーは他の視聴者とデータをやり取りせず CDN からだけ取得します。アップロード帯域を節約し、P2P の相手の入れ替わりによる途切れを避けます。配信ページを再読み込みすると有効になります。
 
+### 记住线路速度 / Remember host speeds / ホストの速度を記憶
+
+默认打开，在设置页“CDN 线路”里可以关闭。Biliweaver 会把最近 6 小时里测到的各线路速度，以及哪些线路刚失败过，保存在 B 站网站自己的本地存储里。打开下一个视频时，不用再把每条线路都试一遍，直接先用快的线路，刚失败过的线路在冷却结束前也不会再用。新视频的第一次测速至少占一半权重，所以网络变了也能很快跟上。只保存主机名、速度和冷却结束的时间。
+
+On by default; it can be switched off under CDN routes in the settings. Biliweaver keeps the speeds measured for each host in the last 6 hours, and which hosts just failed, in bilibili's own local storage on this site. The next video then starts on the fast hosts instead of trying every host once, and a host that just failed stays unused until its cooldown ends. The first measurement on a new video counts for at least half, so a changed network is picked up quickly. Only host names, speeds and cooldown end times are kept.
+
+既定ではオンで、設定画面の「CDN ルート」でオフにできます。Biliweaver は直近 6 時間に測ったホストごとの速度と、失敗したばかりのホストを、bilibili のサイト自身のローカルストレージに保存します。次の動画ではすべてのホストを 1 回ずつ試す代わりに最初から速いホストを使い、失敗したばかりのホストはクールダウンが終わるまで使いません。新しい動画での最初の測定は少なくとも半分の重みを持つので、回線が変わってもすぐに追従します。保存するのはホスト名、速度、クールダウンの終了時刻だけです。
+
 ### 开发者工具 / Developer tools / 開発者ツール
 
-默认关闭，在设置页“开发者”里打开。打开后，Biliweaver 会记录真实播放时的耗时：从点播放到出第一帧、拖动后多久出画面、卡顿的次数和总时长、播放器等第一批数据要多久、每个分片花的时间（包括备份副本和断点续传），以及直播分片的时间。加速关闭时也会记录画面相关的耗时，所以同一个页面开、关各测一次就能对比。播放器面板里会多出“耗时”一页，显示中位数、p90 和次数，可以一键复制完整报告；导出的诊断信息里也会带上这些数据。只记录主机名，不记录视频地址和标题。提交 [Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) 时附上报告，能帮助判断加速在你的网络上效果如何。
+默认关闭，在设置页“开发者”里打开。打开后，Biliweaver 会记录真实播放时的耗时：从打开页面到出第一帧、拖动后多久出画面、卡顿的次数和总时长、播放器等第一批数据要多久、每个分片花的时间（包括备份副本和断点续传），以及直播分片的时间。加速关闭时也会记录画面相关的耗时，所以同一个页面开、关各测一次就能对比。播放器面板里会多出“耗时”一页，显示中位数、p90 和次数，可以一键复制完整报告；导出的诊断信息里也会带上这些数据。只记录主机名，不记录视频地址和标题。提交 [Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) 时附上报告，能帮助判断加速在你的网络上效果如何。
 
-Off by default; switch it on under Developer in the settings. Biliweaver then records how long real playback takes: from pressing play to the first frame, from a seek to the picture, how many stalls and for how long in total, how long the player waits for its first bytes, how long each piece takes (backup copies and resumed pieces included), and how long live segments take. Picture timings are recorded with acceleration off too, so the same page can be measured both ways. The player panel gains a Timing page with the median, p90 and count, and a button that copies the full report; exported diagnostics include the numbers as well. Only host names are kept, never video addresses or titles. Attaching the report to an [issue](https://github.com/ShinyAkira106/biliweaver/issues/new) helps show how well acceleration works on your network.
+“耗时”页里还有“对比拖动”按钮。点一下，Biliweaver 会在当前视频里跳 8 次，按开、关、关、开的顺序一半开着加速、一半关着，每次都跳到前面还没下载的地方，然后显示两边拖动时间的中位数，以及快了多少倍。关闭加速只在这个页面里临时生效，不会改动你的设置，测完后视频会回到原来的位置。视频至少要五六分钟长。
 
-既定ではオフで、設定画面の「開発者」でオンにできます。オンにすると、Biliweaver は実際の再生にかかった時間を記録します：再生を押してから最初の映像まで、シーク後に映像が出るまで、停止の回数と合計時間、プレーヤーが最初のデータを待つ時間、各分割の時間（予備の取得や途中からの再開を含む）、ライブセグメントの時間です。映像に関する時間は高速化がオフのときも記録するので、同じページでオンとオフを比べられます。プレーヤーパネルに「所要時間」ページが加わり、中央値、p90、回数を表示し、完全なレポートをワンクリックでコピーできます。エクスポートする診断情報にも含まれます。記録するのはホスト名だけで、動画アドレスやタイトルは記録しません。[Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) にレポートを添えていただくと、お使いの回線での効果を判断する助けになります。
+Off by default; switch it on under Developer in the settings. Biliweaver then records how long real playback takes: from opening the page to the first frame, from a seek to the picture, how many stalls and for how long in total, how long the player waits for its first bytes, how long each piece takes (backup copies and resumed pieces included), and how long live segments take. Picture timings are recorded with acceleration off too, so the same page can be measured both ways. The player panel gains a Timing page with the median, p90 and count, and a button that copies the full report; exported diagnostics include the numbers as well. Only host names are kept, never video addresses or titles. Attaching the report to an [issue](https://github.com/ShinyAkira106/biliweaver/issues/new) helps show how well acceleration works on your network.
+
+The Timing page also has a Compare seeks button. One click makes Biliweaver jump 8 times through the current video, half with acceleration and half without, in the order on, off, off, on, each time to a place nothing has loaded yet, and then shows the median seek time for each side and how many times faster acceleration was. Acceleration is turned off only inside that page for the test, your settings are never changed, and the video goes back to where it was afterwards. The video needs to be at least five or six minutes long.
+
+既定ではオフで、設定画面の「開発者」でオンにできます。オンにすると、Biliweaver は実際の再生にかかった時間を記録します：ページを開いてから最初の映像まで、シーク後に映像が出るまで、停止の回数と合計時間、プレーヤーが最初のデータを待つ時間、各分割の時間（予備の取得や途中からの再開を含む）、ライブセグメントの時間です。映像に関する時間は高速化がオフのときも記録するので、同じページでオンとオフを比べられます。プレーヤーパネルに「所要時間」ページが加わり、中央値、p90、回数を表示し、完全なレポートをワンクリックでコピーできます。エクスポートする診断情報にも含まれます。記録するのはホスト名だけで、動画アドレスやタイトルは記録しません。[Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) にレポートを添えていただくと、お使いの回線での効果を判断する助けになります。
+
+「所要時間」ページには「シークを比較」ボタンもあります。押すと、Biliweaver は現在の動画で 8 回ジャンプします。オン、オフ、オフ、オンの順に半分は高速化あり、半分はなしで、毎回まだ何も読み込まれていない場所へ移動し、それぞれのシーク時間の中央値と何倍速くなったかを表示します。高速化のオフはそのページの中だけの一時的なもので、設定は変更せず、終わると動画は元の位置に戻ります。動画は 5、6 分以上の長さが必要です。
 
 ## 工作原理 / How it works
 
@@ -262,6 +276,7 @@ page/intercept.js    包装 fetch 和 XHR / fetch and XHR wrapping
 page/vod.js          点播 / videos and bangumi
 page/live.js         直播 / live rooms
 page/selftest.js     线路自检 / route self test
+page/compare.js      对比拖动 / seek comparison
 content/relay.js     页面和扩展之间的桥 / bridge between page and extension
 content/player-button.js  播放器控制栏里的按钮和面板 / control bar button and panel
 popup/               工具栏弹窗 / toolbar popup

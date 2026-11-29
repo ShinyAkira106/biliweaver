@@ -18,7 +18,7 @@ const version = manifest.version;
 const out = join(root, "dist", "biliweaver");
 
 export const BUNDLES = {
-  "bundles/page-video.js": ["shared/settings.js", "page/core.js", "page/transfer.js", "page/intercept.js", "page/vod.js", "page/selftest.js"],
+  "bundles/page-video.js": ["shared/settings.js", "page/core.js", "page/transfer.js", "page/intercept.js", "page/vod.js", "page/selftest.js", "page/compare.js"],
   "bundles/page-live.js": ["shared/settings.js", "page/core.js", "page/transfer.js", "page/intercept.js", "page/live.js", "page/selftest.js"],
   "bundles/relay.js": ["shared/settings.js", "shared/site.js", "shared/i18n.js", "content/relay.js", "content/player-button.js"]
 };

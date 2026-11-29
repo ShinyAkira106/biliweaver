@@ -108,7 +108,7 @@ const context = vm.createContext({
 });
 context.globalThis = context;
 context.window = context;
-for (const file of ["shared/settings.js", "page/core.js", "page/transfer.js", "page/intercept.js", "page/vod.js", "page/live.js", "page/selftest.js"]) {
+for (const file of ["shared/settings.js", "page/core.js", "page/transfer.js", "page/intercept.js", "page/vod.js", "page/live.js", "page/selftest.js", "page/compare.js"]) {
   vm.runInContext(readFileSync(join(root, file), "utf8"), context, { filename: file });
 }
 const bw = context.__biliweaver;
@@ -471,10 +471,14 @@ test("the cache budget follows the device memory and the second buffer", async (
 });
 
 // A video element the engine can ask for the playback position.
-const withVideo = (video) => { context.document.querySelector = (selector) => (selector === "video" ? video : null); };
+const withVideo = (video) => {
+  bw.media.forgetVideo();
+  context.document.querySelector = (selector) => (selector === "video" ? video : null);
+};
 const highestByte = () => Math.max(...requests.map((item) => Number(/bytes=\d+-(\d+)/.exec(item.range)?.[1]) || 0));
 
 test("prefetch reaches the buffer length past the playback position", async () => {
+  bw.transfer.ramp.ms = 0;
   for (const [seconds, expectedEnd] of [[45, 45 * 100 * 1024 - 1], [30, 30 * 100 * 1024 - 1]]) {
     await fresh();
     bw.guard.reset();
@@ -491,8 +495,35 @@ test("prefetch reaches the buffer length past the playback position", async () =
     const memory = bw.transfer.memorySnapshot();
     assert.ok(memory.aheadSeconds >= seconds - 11 && memory.aheadSeconds <= seconds + 1, `buffered ${memory.aheadSeconds} s`);
   }
+  bw.transfer.ramp.ms = 4000;
   delete context.document.querySelector;
   setSettings({});
+});
+
+test("after a start or seek, prefetch loads a short stretch first and the rest a moment later", async () => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn(healthy());
+  bw.transfer.ramp.ms = 400;
+  try {
+    setSettings({ prefetch: true, bufferSeconds: 45 });
+    withVideo({ isConnected: true, currentTime: 0, duration: 600 });
+    bw.media.update(false);
+    bw.media.setBitrate(bw.util.fileKey(mediaUrl), 800 * 1024); // 100 KB a second
+    const idle = async () => { for (let i = 0; i < 60 && bw.slots.inUse + bw.slots.queued; i += 1) await sleep(25); };
+    await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-1048575" } }));
+    await idle();
+    const short = highestByte();
+    assert.ok(short >= 1048576 + 900 * 1024 && short <= 1048576 + 1100 * 1024, `about ten seconds past the request first, reached ${short}`);
+    await sleep(450);
+    await idle();
+    const full = highestByte();
+    assert.ok(Math.abs(full - (45 * 100 * 1024 - 1)) < 1024 * 1024, `then the whole buffer length, reached ${full}`);
+  } finally {
+    bw.transfer.ramp.ms = 4000;
+    delete context.document.querySelector;
+    setSettings({});
+  }
 });
 
 test("4K at 180 seconds is held back by memory unless the second buffer is on", async () => {
@@ -514,6 +545,7 @@ test("a seek stops pieces loaded ahead for the old position", async () => {
   const slow = {};
   for (const [host, value] of Object.entries(healthy())) slow[host] = { ...value, bps: 256 * 1024 };
   resetCdn(slow);
+  bw.transfer.ramp.ms = 0;
   setSettings({ prefetch: true, bufferSeconds: 180, threads: 2 });
   withVideo({ isConnected: true, currentTime: 0, duration: 600 });
   bw.media.setBitrate(bw.util.fileKey(mediaUrl), 800 * 1024);
@@ -527,6 +559,7 @@ test("a seek stops pieces loaded ahead for the old position", async () => {
   await sleep(20);
   assert.ok(file.entries.every((entry) => entry.done || entry.end >= seekStart), "pieces before the new position stopped");
   await bytesOf(await second);
+  bw.transfer.ramp.ms = 4000;
   delete context.document.querySelector;
   setSettings({});
   await fresh();
@@ -600,6 +633,147 @@ test("a piece that breaks off goes on from the byte it reached", async () => {
   assert.ok(ranges[1].start > 1048576 && ranges[1].start <= 1048576 + 320 * 1024, `the retry starts where the break was, not at the piece start: ${ranges[1].start}`);
   assert.equal(ranges[1].end, 1572863);
   assert.equal(bw.stats.counters.resumedPieces, resumed + 1);
+  setSettings({});
+});
+
+test("host speeds and cooldowns are remembered for the next page, for six hours", async () => {
+  await fresh();
+  setSettings({});
+  storage.delete("biliweaver:hosts");
+  const fast = "upos-sz-mirrorcos.bilivideo.com";
+  const slow = "upos-sz-mirrorali.bilivideo.com";
+  const middle = "upos-sz-mirrorhw.bilivideo.com";
+  const broken = "upos-sz-mirror08c.bilivideo.com";
+  const untried = "upos-sz-mirrorcoso1.bilivideo.com";
+  bw.hosts.success(fast, 4 * 1024 * 1024, 400);
+  bw.hosts.success(slow, 512 * 1024, 2000);
+  bw.hosts.success(middle, 2 * 1024 * 1024, 1000);
+  bw.hosts.failure(broken, "HTTP 403", { hard: true });
+  const now = Date.now();
+  bw.hosts.remember(now);
+  const saved = JSON.parse(storage.get("biliweaver:hosts"));
+  assert.deepEqual(Object.keys(saved).sort(), [broken, fast, middle, slow].sort());
+  assert.ok(!JSON.stringify(saved).includes("upgcxcode"), "only host names are kept");
+
+  // A new page: nothing measured yet, but the fast host is used first and the broken one
+  // is still left alone, instead of trying every host once.
+  bw.hosts.reset();
+  assert.equal(bw.hosts.recall(now), 4);
+  const candidates = [untried, slow, broken, middle, fast].map((host) => ({ host }));
+  assert.equal(bw.hosts.pick(candidates).host, fast);
+  assert.equal(bw.hosts.usable(broken), false, "the cooldown carries over");
+  // The first real measurement counts for at least half.
+  const before = bw.hosts.get(fast).speed;
+  bw.hosts.success(fast, 1024 * 1024, 1024);
+  const after = bw.hosts.get(fast).speed;
+  assert.ok(Math.abs(after - (before + 1024) / 2) < 0.01, `${before} and 1024 bytes/ms make ${after}`);
+
+  bw.hosts.reset();
+  assert.equal(bw.hosts.recall(now + 7 * 60 * 60 * 1000), 0, "older than six hours is forgotten");
+  setSettings({ rememberHosts: false });
+  assert.equal(bw.hosts.recall(now), 0, "the switch turns it off");
+  bw.hosts.success(fast, 1024, 1);
+  bw.hosts.remember(now + 1);
+  assert.equal(JSON.parse(storage.get("biliweaver:hosts"))[fast].at, now, "and nothing is written");
+  bw.hosts.reset();
+  storage.delete("biliweaver:hosts");
+  setSettings({});
+});
+
+test("the seek comparison times jumps with and without acceleration, and puts things back", async () => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn(healthy());
+  setSettings({});
+  // A stand in video: a jump takes 40 ms with acceleration and 160 ms without.
+  const listeners = new Map();
+  const modes = [];
+  let time = 33;
+  const video = {
+    isConnected: true, duration: 1800, buffered: { length: 0 },
+    get currentTime() { return time; },
+    set currentTime(value) {
+      time = value;
+      if (modes.length < 8) modes.push(bw.compareOff ? "off" : "on");
+      setTimeout(() => (listeners.get("seeked") || []).forEach((fn) => fn()), bw.compareOff ? 160 : 40);
+    },
+    addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]); },
+    removeEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).filter((item) => item !== fn)); }
+  };
+  withVideo(video);
+  bw.compare.timing.settleMs = 0;
+  try {
+    const progress = [];
+    const result = await bw.compare.start((done, total) => progress.push(`${done}/${total}`));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(modes, ["on", "off", "off", "on", "on", "off", "off", "on"], "on, off, off, on: drift favours neither side");
+    assert.equal(result.on.count, 4);
+    assert.equal(result.off.count, 4);
+    assert.ok(result.on.p50 >= 35 && result.on.p50 < 120, `on ${result.on.p50}`);
+    assert.ok(result.off.p50 >= 150 && result.off.p50 < 260, `off ${result.off.p50}`);
+    assert.ok(result.faster >= 1.8, `faster ${result.faster}`);
+    assert.equal(progress.at(-1), "8/8");
+    const places = result.seeks.map((seek) => seek.position);
+    for (let i = 1; i < places.length; i += 1) assert.ok(places[i] - places[i - 1] >= 90, "far enough apart that nothing is loaded there");
+    assert.equal(time, 33, "the video goes back to where it was");
+    assert.equal(bw.compareOff, false);
+    assert.equal(bw.settings.enabled, true, "the stored settings were never touched");
+    setSettings({ devTools: true });
+    assert.equal(timingReport().compare.on.count, 4, "the timing report carries the result");
+
+    // While a jump runs without acceleration, the player's requests go the usual way.
+    const before = bw.stats.counters.acceleratedRequests;
+    bw.compareOff = true;
+    await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-65535" } }));
+    bw.compareOff = false;
+    assert.equal(bw.stats.counters.acceleratedRequests, before);
+
+    video.duration = 240;
+    assert.equal((await bw.compare.start()).reason, "tooShort");
+    withVideo(null);
+    assert.equal((await bw.compare.start()).reason, "noVideo");
+  } finally {
+    bw.compare.timing.settleMs = 2000;
+    bw.compareOff = false;
+    delete context.document.querySelector;
+    setSettings({});
+  }
+});
+
+test("prefetch leaves one connection free for what the player waits for", async () => {
+  await fresh();
+  bw.guard.reset();
+  setSettings({ threads: 4 });
+  const flush = () => sleep(0);
+  // Prefetch asks for more than there are connections: it gets three of four.
+  const low = [];
+  for (let i = 0; i < 5; i += 1) bw.slots.acquire({ priority: "low" }).then((release) => low.push(release));
+  await flush();
+  assert.equal(low.length, 3, "the last connection stays free");
+  assert.equal(bw.slots.inUse, 3);
+  assert.equal(bw.slots.tryAcquire("low"), null, "a backup copy of prefetch may not take it either");
+  // A request the player waits for starts at once on the free connection.
+  let high = null;
+  bw.slots.acquire({ priority: "high" }).then((release) => { high = release; });
+  await flush();
+  assert.ok(high, "the player's request did not queue behind prefetch");
+  assert.equal(bw.slots.tryAcquire("high"), null, "all four are busy now");
+  high();
+  // The freed connection is kept back again, not handed to the waiting prefetch.
+  await flush();
+  assert.equal(low.length, 3);
+  const backup = bw.slots.tryAcquire("urgent");
+  assert.ok(backup, "a backup copy for the player may use the kept connection");
+  backup();
+  low.shift()();
+  await flush();
+  assert.equal(low.length, 3, "a finished prefetch piece makes room for the next one");
+  while (low.length) low.shift()();
+  for (let i = 0; i < 20 && (bw.slots.inUse || bw.slots.queued); i += 1) {
+    await flush();
+    while (low.length) low.shift()();
+  }
+  assert.equal(bw.slots.inUse + bw.slots.queued, 0);
   setSettings({});
 });
 
@@ -804,7 +978,8 @@ test("developer timing measures startup, seeks, stalls, player requests and piec
   bw.timing.video("seeked", 11000);
   setSettings({ prefetch: false, devTools: true });
   const summary = bw.timing.summary();
-  assert.equal(summary.startupMs, 840, "from play to the first frame");
+  assert.equal(summary.startupMs, 1840, "from the page start to the first frame");
+  assert.equal(summary.startupPlayToFrameMs, 840, "and from play to the first frame");
   assert.equal(summary.seek.count, 1);
   assert.equal(summary.seek.p50, 620);
   assert.equal(summary.seekOff.p50, 2000, "a seek with acceleration off is kept apart");

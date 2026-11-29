@@ -548,6 +548,16 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
       assert.ok(report.summary.request.count >= 1 && report.summary.piece.count >= 1, JSON.stringify(report.summary));
       const raw = JSON.stringify(report);
       for (const secret of ["upgcxcode", "upsig", "deadline", "BV1test", await page.title()].filter(Boolean)) assert.ok(!raw.includes(secret), `report holds ${secret}`);
+      // The seek comparison runs in the engine and answers in the panel; the stub page has
+      // no video to jump through.
+      const compareNote = page.locator("#right .biliweaver-ctrl .tm-compare [data-tm=compare-note]");
+      assert.match(await compareNote.innerText(), /Jumps 8 times/);
+      await page.locator("#right .biliweaver-ctrl .tm-run").click();
+      try {
+        await compareNote.filter({ hasText: /No video found/ }).waitFor({ timeout: 3000 });
+      } catch (error) {
+        throw new Error(`compare note: ${await compareNote.innerText()}`);
+      }
     } finally {
       await page.keyboard.press("Escape");
       if (await page.locator("#right .biliweaver-ctrl .panel").isVisible()) await page.mouse.click(200, 200);

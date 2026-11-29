@@ -160,11 +160,26 @@
   // Host pool: what Biliweaver has learned about each CDN host on this page.
   // ---------------------------------------------------------------------------------
   const hosts = new Map();
+  const isKnown = (entry) => entry.samples > 0 || entry.remembered;
+  // What was measured on earlier pages of this site (the last 6 hours), so a new video
+  // starts on the hosts that were fast and leaves alone the ones still cooling down.
+  // Only host names, speeds and cooldown ends are stored, in this site's localStorage.
+  const MEMORY_KEY = "biliweaver:hosts";
+  const MEMORY_MS = 6 * 60 * 60 * 1000;
+  const MEMORY_MAX = 32;
+  const readMemory = () => {
+    try {
+      const saved = JSON.parse(root.localStorage?.getItem(MEMORY_KEY) || "{}");
+      return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    } catch (_error) {
+      return {};
+    }
+  };
   bw.hosts = {
     get(host) {
       let entry = hosts.get(host);
       if (!entry) {
-        entry = { host, speed: 0, samples: 0, inflight: 0, failures: 0, cooldownUntil: 0, bytes: 0, requests: 0, errors: 0, lastError: "" };
+        entry = { host, speed: 0, samples: 0, remembered: false, inflight: 0, failures: 0, cooldownUntil: 0, bytes: 0, requests: 0, errors: 0, lastError: "" };
         hosts.set(host, entry);
       }
       return entry;
@@ -177,7 +192,12 @@
       const sample = bytes / Math.max(1, ms);
       // Short requests mostly measure latency; weigh them less.
       const weight = Math.min(1, bytes / (256 * 1024)) * 0.35 + 0.05;
-      entry.speed = entry.samples ? entry.speed * (1 - weight) + sample * weight : sample;
+      // A speed remembered from an earlier page counts as a guess: the first real
+      // measurement weighs at least half.
+      if (entry.samples) entry.speed = entry.speed * (1 - weight) + sample * weight;
+      else if (entry.remembered) entry.speed = entry.speed * (1 - Math.max(weight, 0.5)) + sample * Math.max(weight, 0.5);
+      else entry.speed = sample;
+      entry.remembered = false;
       entry.samples += 1;
       entry.failures = 0;
       entry.bytes += bytes;
@@ -196,7 +216,7 @@
     // The host expected to finish a request soonest, from the given ones.
     pick(candidates, exclude = new Set()) {
       const now = Date.now();
-      const known = [...hosts.values()].filter((entry) => entry.samples > 0).map((entry) => entry.speed).sort((a, b) => a - b);
+      const known = [...hosts.values()].filter(isKnown).map((entry) => entry.speed).sort((a, b) => a - b);
       const median = known.length ? known[Math.floor(known.length / 2)] : 1;
       let best = null;
       let bestScore = -Infinity;
@@ -205,7 +225,7 @@
         const entry = bw.hosts.get(candidate.host);
         if (entry.cooldownUntil > now) continue;
         // An untried host is assumed a bit better than the median, so each gets tried once.
-        const speed = entry.samples ? entry.speed : median * 1.15 + 0.001;
+        const speed = isKnown(entry) ? entry.speed : median * 1.15 + 0.001;
         const score = speed / (entry.inflight + 1) - (candidate.penalty || 0) * median;
         if (score > bestScore) {
           bestScore = score;
@@ -218,11 +238,46 @@
     // not cooling down), in bytes per millisecond; 0 before anything is measured.
     typicalSpeed() {
       const now = Date.now();
-      const known = [...hosts.values()].filter((entry) => entry.samples > 0 && entry.cooldownUntil <= now).map((entry) => entry.speed).sort((a, b) => a - b);
+      const known = [...hosts.values()].filter((entry) => isKnown(entry) && entry.cooldownUntil <= now).map((entry) => entry.speed).sort((a, b) => a - b);
       return known.length ? known[Math.floor(known.length / 2)] : 0;
     },
     reset() {
       hosts.clear();
+    },
+    // Load what earlier pages measured (when the switch is on). Hosts measured on this
+    // page already keep their own numbers.
+    recall(now = Date.now()) {
+      if (!bw.settings.rememberHosts) return 0;
+      let count = 0;
+      for (const [host, saved] of Object.entries(readMemory())) {
+        if (!saved || now - Number(saved.at) > MEMORY_MS || !(Number(saved.speed) >= 0)) continue;
+        const entry = bw.hosts.get(host);
+        if (entry.samples > 0) continue;
+        entry.speed = Number(saved.speed);
+        entry.remembered = entry.speed > 0;
+        if (Number(saved.coolUntil) > now) entry.cooldownUntil = Math.max(entry.cooldownUntil, Number(saved.coolUntil));
+        count += 1;
+      }
+      return count;
+    },
+    // Store this page's measurements, merged with what other tabs stored.
+    remember(now = Date.now()) {
+      if (!bw.settings.rememberHosts) return;
+      const memory = readMemory();
+      for (const entry of hosts.values()) {
+        if (!entry.samples && entry.cooldownUntil <= now) continue;
+        const before = memory[entry.host];
+        memory[entry.host] = {
+          at: now,
+          speed: Math.round((entry.samples ? entry.speed : Number(before?.speed) || 0) * 1000) / 1000,
+          coolUntil: entry.cooldownUntil > now ? entry.cooldownUntil : 0
+        };
+      }
+      const kept = Object.entries(memory)
+        .filter(([, saved]) => saved && now - Number(saved.at) <= MEMORY_MS)
+        .sort((a, b) => b[1].at - a[1].at)
+        .slice(0, MEMORY_MAX);
+      try { root.localStorage?.setItem(MEMORY_KEY, JSON.stringify(Object.fromEntries(kept))); } catch (_error) {}
     },
     snapshot() {
       const now = Date.now();
@@ -407,6 +462,8 @@
   // data. The video element's own events tell which.
   // ---------------------------------------------------------------------------------
   let videoPaused = false;
+  // Set only by the seek comparison, for the jumps it times without acceleration.
+  bw.compareOff = false;
   let lastVideo = null;
   // Bytes per second of each stream, from the bandwidth the play address answer lists.
   const bitrates = new Map();
@@ -434,6 +491,10 @@
       const duration = Number(findVideo()?.duration);
       return total > 0 && Number.isFinite(duration) && duration > 1 ? total / duration : 0;
     },
+    // The video element the page plays, or null.
+    video: () => findVideo(),
+    // Look the element up again next time (the page swapped its player; tests use it too).
+    forgetVideo() { lastVideo = null; },
     // Seconds into the video, or null when there is no video element to ask.
     position() {
       const time = Number(findVideo()?.currentTime);
@@ -457,9 +518,17 @@
   const waiting = { urgent: [], high: [], low: [] };
   const queueOf = (priority) => waiting[priority] || waiting.high;
   let inUse = 0;
+  // Prefetch may never take the last connection, so a request the player waits for (or
+  // a backup copy of one) can always start at once instead of queueing behind prefetch.
+  // With a single thread there is nothing to keep back.
+  const reserved = () => (bw.guard.threads() >= 2 ? 1 : 0);
+  const lowLimit = () => bw.guard.threads() - reserved();
   function pump() {
-    while (inUse < bw.guard.threads() && (waiting.urgent.length || waiting.high.length || waiting.low.length)) {
-      const next = waiting.urgent.shift() || waiting.high.shift() || waiting.low.shift();
+    for (;;) {
+      let next = null;
+      if (inUse < bw.guard.threads() && (waiting.urgent.length || waiting.high.length)) next = waiting.urgent.shift() || waiting.high.shift();
+      else if (inUse < lowLimit() && waiting.low.length) next = waiting.low.shift();
+      if (!next) return;
       if (next.cancelled) continue;
       next.cancelled = true;
       inUse += 1;
@@ -503,13 +572,17 @@
       queueOf(level).push(ticket);
       pump();
     },
-    // A slot right now, or null; used for hedged duplicates, which must never queue.
-    tryAcquire() {
-      if (inUse >= bw.guard.threads() || waiting.urgent.length || waiting.high.length) return null;
+    // A slot right now, or null; used for hedged duplicates, which must never queue. A
+    // backup copy of prefetch keeps to the prefetch limit; one the player waits for may
+    // use the reserved connection.
+    tryAcquire(priority = "high") {
+      const limit = priority === "low" ? lowLimit() : bw.guard.threads();
+      if (inUse >= limit || waiting.urgent.length || waiting.high.length) return null;
       inUse += 1;
       return release();
     },
     get inUse() { return inUse; },
+    get reserved() { return reserved(); },
     get queued() { return waiting.urgent.length + waiting.high.length + waiting.low.length; }
   };
   bw.onSettings(() => pump());
@@ -553,7 +626,7 @@
     const at = (share) => sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))];
     return { count: sorted.length, p50: whole(at(0.5)), p90: whole(at(0.9)), max: whole(sorted[sorted.length - 1]) };
   }
-  const accelerating = () => bw.settings.enabled && !bw.guard.paused();
+  const accelerating = () => bw.settings.enabled && !bw.compareOff && !bw.guard.paused();
 
   bw.timing = {
     on: timingOn,
@@ -573,7 +646,7 @@
       if (timingEvents.length > TIMING_RECENT) timingEvents.shift();
     },
     // Video element events, with the time in milliseconds since the page started loading.
-    // Startup runs from the first "play" (or the page start) to the first frame; a seek
+    // Startup runs from the page start to the first frame (and also from "play"); a seek
     // from "seeking" to "seeked"; a stall from "waiting" to "playing" outside a seek. Each
     // sample says whether acceleration was on, so the same page can be measured both ways.
     video(type, now = bw.native.now()) {
@@ -596,7 +669,9 @@
       else if (type === "playing") {
         if (!watch.startupDone) {
           watch.startupDone = true;
-          bw.timing.add("startup", { ms: whole(now - (watch.playAt ?? 0)), fromPageMs: whole(now), accelerated });
+          // bilibili starts the video only once data is in, so "play" to the first frame
+          // is nearly nothing; the wait the viewer feels runs from the page start.
+          bw.timing.add("startup", { ms: whole(now), playToFrameMs: whole(now - (watch.playAt ?? 0)), accelerated });
         } else if (watch.waitAt !== null) {
           bw.timing.add("stall", { ms: whole(now - watch.waitAt), accelerated });
           watch.waitAt = null;
@@ -618,6 +693,7 @@
         since: timingSince,
         samples: [...rings.values()].reduce((sum, ring) => sum + ring.length, 0),
         startupMs: startup ? startup.ms : null,
+        startupPlayToFrameMs: startup ? startup.playToFrameMs : null,
         startupAccelerated: startup ? startup.accelerated : null,
         seek: spread(ms(on("seek"))),
         seekOff: spread(ms(off("seek"))),
@@ -654,13 +730,14 @@
         version: bw.version,
         generatedAt: new Date().toISOString(),
         page: root.location?.hostname === "live.bilibili.com" ? "live" : "video",
-        settings: { enabled: s.enabled, threads: s.threads, autoThreads: s.autoThreads, chunkKB: s.chunkKB, prefetch: s.prefetch, bufferSeconds: s.bufferSeconds, secondaryBuffer: s.secondaryBuffer, cdn: s.cdn, avoidPcdn: s.avoidPcdn, audio: s.audio, liveRace: s.liveRace, preferHls: s.preferHls },
+        settings: { enabled: s.enabled, threads: s.threads, autoThreads: s.autoThreads, chunkKB: s.chunkKB, prefetch: s.prefetch, bufferSeconds: s.bufferSeconds, secondaryBuffer: s.secondaryBuffer, cdn: s.cdn, avoidPcdn: s.avoidPcdn, audio: s.audio, liveRace: s.liveRace, preferHls: s.preferHls, rememberHosts: s.rememberHosts },
         summary: bw.timing.summary(),
         protection: bw.guard.snapshot(),
         hosts: bw.hosts.snapshot().map(({ host, speedKBps, requests, errors, cooling }) => ({ host, speedKBps, requests, errors, cooling })),
         counters: { ...counters },
         recent,
-        events: timingEvents.map((item) => ({ ...item, at: new Date(item.at).toISOString() }))
+        events: timingEvents.map((item) => ({ ...item, at: new Date(item.at).toISOString() })),
+        compare: bw.compare?.last ? { ...bw.compare.last, at: new Date(bw.compare.last.at || Date.now()).toISOString() } : null
       };
     },
     reset() {
@@ -677,10 +754,18 @@
   });
   root.document?.addEventListener("biliweaver:timing-reset", () => bw.timing.reset());
 
+  // Host memory: read once the settings are known, written every 10 seconds and when the
+  // page goes away.
+  bw.ready.then(() => bw.hosts.recall());
+  let rememberTick = 0;
+  root.addEventListener?.("pagehide", () => bw.hosts.remember());
+
   let lastSent = "";
   let lastSentAt = 0;
   setInterval(() => {
-    bw.guard.autoTick({ speedBps: bw.stats.speedBps(), busy: bw.slots.queued > 0 && inUse >= bw.guard.threads() });
+    rememberTick = (rememberTick + 1) % 10;
+    if (rememberTick === 0) bw.hosts.remember();
+    bw.guard.autoTick({ speedBps: bw.stats.speedBps(), busy: bw.slots.queued > 0 && inUse >= bw.guard.threads() - bw.slots.reserved });
     const snapshot = {
       version: bw.version,
       enabled: bw.settings.enabled,

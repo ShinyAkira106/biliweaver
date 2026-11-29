@@ -139,7 +139,7 @@
 
   intercept.addRoute((request) => {
     if (request.method !== "GET" || !isMedia(request.url)) return null;
-    if (bw.isReady && !bw.settings.enabled) return null;
+    if (bw.isReady && (!bw.settings.enabled || bw.compareOff)) return null;
     if (bw.guard.paused()) return null;
     // Past its deadline the address only gets 403s; bilibili's player sees that and asks for
     // a new one, which is accelerated again.
@@ -150,7 +150,7 @@
     if (rangeHeader && !util.parseRangeHeader(rangeHeader)) return null;
     return async () => {
       await bw.ready;
-      if (!bw.settings.enabled) throw intercept.PASS;
+      if (!bw.settings.enabled || bw.compareOff) throw intercept.PASS;
       scanPlayinfo();
       lastMediaUrl = request.url;
       const range = rangeHeader ? util.parseRangeHeader(rangeHeader) : { start: 0, end: null };

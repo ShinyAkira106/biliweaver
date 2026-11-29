@@ -4,6 +4,24 @@
 
 Full notes for every version (Chinese, English and Japanese) are on the [Releases](https://github.com/ShinyAkira106/biliweaver/releases) page; this file is the short summary.
 
+## 1.9.0 (2026-11-29)
+
+**更温和的提前下载**：刚打开视频或拖动之后，提前下载先只补大约 10 秒，几秒后再补满预缓冲时长；提前下载也不再占满所有连接，总会留一个给播放器正在等的请求。拖动以后，播放器的下一批请求不会再排在一大批分片后面。
+
+**Gentler prefetch**: right after a video opens or seeks, prefetch first loads about 10 seconds and fills the rest of the buffer a few seconds later, and it never takes every connection: one is always kept for what the player is waiting on. After a seek, the player's next requests no longer wait behind a large batch of pieces.
+
+**记住线路速度**：默认打开。最近 6 小时测到的线路速度和冷却状态保存在这个网站里，下一个视频直接先用快的线路，跳过刚失败过的线路。
+
+**Remember host speeds**: on by default. Host speeds and cooldowns measured in the last 6 hours are kept on this site, so the next video starts on the fast hosts and skips ones that just failed.
+
+**对比拖动**：开发者工具的“耗时”页里新增按钮，在当前视频里按开、关、关、开的顺序跳 8 次，给出开启和关闭加速时拖动时间的中位数和倍数。不会改动设置。
+
+**Compare seeks**: a new button on the developer Timing page jumps 8 times through the current video in the order on, off, off, on, and shows the median seek time with and without acceleration and the ratio. Settings are never changed.
+
+**修复真实页面上的耗时记录**：1.8.1 里播放、拖动和暂停事件在真实页面上会报错，起播、拖动和卡顿的耗时因此一直是空的。起播时间现在从打开页面算到第一帧。
+
+**Timing fixed on real pages**: in 1.8.1, play, seek and pause events threw an error on real pages, so startup, seek and stall timings stayed empty. Startup is now measured from opening the page to the first frame.
+
 ## 1.8.1 (2026-11-29)
 
 **开发者工具**：默认关闭。打开后记录真实播放的耗时（起播、拖动、卡顿、首字节、分片、直播分片），在播放器面板的“耗时”页查看和复制报告，导出的诊断信息里也会带上。
