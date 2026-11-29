@@ -5,15 +5,16 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-2f8f7b"></a>
   <img alt="Chrome 116+" src="https://img.shields.io/badge/Chrome-116%2B-2f8f7b">
+  <img alt="Firefox 128+ (experimental)" src="https://img.shields.io/badge/Firefox-128%2B%20experimental-d97706">
   <img alt="Manifest V3" src="https://img.shields.io/badge/Manifest-V3-2f8f7b">
   <a href="https://github.com/ShinyAkira106"><img alt="Author: ShinyAkira" src="https://img.shields.io/badge/author-ShinyAkira-2f8f7b?logo=github"></a>
 </p>
 
 简体中文 · English · 日本語（界面支持三种语言 / interface in three languages / 3 言語に対応）
 
-一个 Chrome 扩展：把哔哩哔哩播放器的视频分段请求拆成多路，同时从多个 CDN 下载，再按顺序交回给播放器，让缓冲更快。直播间也会优选线路，并提前下载 HLS 分片。B 站自己的播放器、弹幕、画质切换都照常使用。
+一个 Chrome 扩展：把哔哩哔哩播放器的视频分段请求拆成多路，同时从多个 CDN 下载，再按顺序交回给播放器，让缓冲更快。直播间也会优选线路，并提前下载 HLS 分片。B 站自己的播放器、弹幕、画质切换都照常使用。另外提供实验性的 Firefox 版本，电脑版和安卓版 Firefox 都可以用。
 
-A Chrome extension that splits the bilibili player's video segment requests into several parallel downloads from multiple CDN hosts, then hands the bytes back to the player in order, so buffering is faster. In live rooms it also orders the CDN hosts by speed and prefetches HLS segments. bilibili's own player, danmaku and quality switching keep working as usual.
+A Chrome extension that splits the bilibili player's video segment requests into several parallel downloads from multiple CDN hosts, then hands the bytes back to the player in order, so buffering is faster. In live rooms it also orders the CDN hosts by speed and prefetches HLS segments. bilibili's own player, danmaku and quality switching keep working as usual. An experimental Firefox version is also available, for Firefox on desktop and Android.
 
 <p align="center">
   <img src="docs/images/player-panel.png" width="560" alt="播放器里的 Biliweaver 面板 / The Biliweaver panel inside the player">
@@ -27,6 +28,20 @@ The Biliweaver panel in the player's control bar.
 从 [Releases](https://github.com/ShinyAkira106/biliweaver/releases) 下载 `biliweaver-v版本号.zip` 并解压到一个固定的文件夹。打开 `chrome://extensions`（Edge 是 `edge://extensions`），打开右上角的“开发者模式”，点“加载已解压的扩展程序”，选择解压出来、里面有 `manifest.json` 的文件夹。需要 Chrome 116 或更新的版本。
 
 Download `biliweaver-v<version>.zip` from [Releases](https://github.com/ShinyAkira106/biliweaver/releases) and unzip it into a folder you will keep. Open `chrome://extensions` (or `edge://extensions`), switch on Developer mode, choose "Load unpacked", and pick the unzipped folder that contains `manifest.json`. Chrome 116 or newer is required.
+
+### Firefox（实验性） / Firefox (experimental) / Firefox（実験的）
+
+从 [Releases](https://github.com/ShinyAkira106/biliweaver/releases) 下载 `biliweaver-firefox-v版本号.zip`，需要 Firefox 128 或更新的版本（电脑版和安卓版都可以）。这个安装包还没有经过 Mozilla 签名，正式版 Firefox 只能临时加载：在电脑上打开 `about:debugging`，选“此 Firefox”，点“临时载入附加组件”，选择 zip 文件，重启浏览器后需要重新加载。安卓版需要 Firefox Nightly 才能从文件安装未签名的扩展。安卓版的 B 站是手机网页，没有电脑版的播放器控制栏，所以看不到播放器里的按钮，可以从 Firefox 的扩展菜单打开设置。
+
+Download `biliweaver-firefox-v<version>.zip` from [Releases](https://github.com/ShinyAkira106/biliweaver/releases); Firefox 128 or newer is required, on desktop or Android. The package is not signed by Mozilla yet, so release Firefox can only load it temporarily: on a computer, open `about:debugging`, choose "This Firefox", click "Load Temporary Add-on" and pick the zip; it has to be loaded again after a restart. On Android, installing an unsigned add-on from a file needs Firefox Nightly. bilibili on Android is the mobile site, which has no desktop player control bar, so the button in the player does not appear; the settings open from Firefox's extensions menu.
+
+[Releases](https://github.com/ShinyAkira106/biliweaver/releases) から `biliweaver-firefox-v<バージョン>.zip` をダウンロードしてください。Firefox 128 以降が必要です（パソコン版と Android 版）。このパッケージはまだ Mozilla の署名を受けていないため、通常版の Firefox では一時的にしか読み込めません。パソコンでは `about:debugging` を開き、「この Firefox」から「一時的なアドオンを読み込む」を押して zip を選びます。再起動すると読み込み直しが必要です。Android で署名のないアドオンをファイルからインストールするには Firefox Nightly が必要です。Android の bilibili はモバイル版のページで、パソコン版のプレーヤーのコントロールバーがないため、プレーヤー内のボタンは表示されません。設定は Firefox の拡張機能メニューから開けます。
+
+这个版本是实验性的：它和 Chrome 版用同一套代码，通过了自动检查，但还没有在真正的 Firefox 里测试过。遇到问题欢迎提交 [Issue](https://github.com/ShinyAkira106/biliweaver/issues/new)。
+
+This version is experimental: it runs the same code as the Chrome version and passes the automated checks, but has not yet been tried in a real Firefox. Please report problems in an [issue](https://github.com/ShinyAkira106/biliweaver/issues/new).
+
+このバージョンは実験的です。Chrome 版と同じコードで自動チェックには合格していますが、実際の Firefox ではまだ試していません。問題があれば [Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) でお知らせください。
 
 > [!WARNING]
 > 请不要和其他 B 站加速脚本或扩展同时使用，比如 Bilibili-thread-ripper（BTR）。它们和 Biliweaver 一样会接管页面里的视频请求，同时开启会互相干扰，可能导致卡顿、重复下载或者播放失败。安装 Biliweaver 之前，先在扩展管理页或脚本管理器里把它们关掉。只替换 CDN 的油猴脚本可以一起用：被它换到别的主机的视频照样会加速，但用哪些线路由 Biliweaver 的“CDN 线路”决定。
@@ -194,14 +209,6 @@ Experimental and off by default. When downloads keep waiting in line, one more s
 "Race live hosts" is on by default: when an HLS segment is slower than usual or fails, a second copy starts at once on another host of the same stream, and whichever finishes first is used. "Turn off live P2P" is experimental and off by default: when on, the live player stops sharing the stream with other viewers and downloads from the CDN only, which saves upload bandwidth and avoids stalls when peers come and go. It takes effect after the room reloads.
 
 「ライブを複数ホストで競争」は既定でオンです。HLS セグメントがいつもより遅いか失敗したとき、同じ配信の別ホストからすぐにもう 1 つ取得し、先に終わった方を使います。「ライブの P2P をオフ」は実験的な機能で、既定ではオフです。オンにすると、ライブプレーヤーは他の視聴者とデータをやり取りせず CDN からだけ取得します。アップロード帯域を節約し、P2P の相手の入れ替わりによる途切れを避けます。配信ページを再読み込みすると有効になります。
-
-### Firefox 和安卓版 Firefox / Firefox and Firefox for Android / Firefox と Android 版 Firefox
-
-实验性。从 Releases 下载 `biliweaver-firefox-v版本号.zip`，需要 Firefox 128 或更新的版本（电脑版和安卓版都可以）。这个安装包还没有经过 Mozilla 签名，正式版 Firefox 只能临时加载：在电脑上打开 `about:debugging`，选“此 Firefox”，点“临时载入附加组件”，选择 zip 文件，重启浏览器后需要重新加载。安卓版需要 Firefox Nightly 才能从文件安装未签名的扩展。安卓版的 B 站是手机网页，没有电脑版的播放器控制栏，所以看不到播放器里的按钮，可以从 Firefox 的扩展菜单打开设置。
-
-Experimental. Download `biliweaver-firefox-v<version>.zip` from Releases; Firefox 128 or newer is required, on desktop or Android. The package is not signed by Mozilla yet, so release Firefox can only load it temporarily: on a computer, open `about:debugging`, choose "This Firefox", click "Load Temporary Add-on" and pick the zip; it has to be loaded again after a restart. On Android, installing an unsigned add-on from a file needs Firefox Nightly. bilibili on Android is the mobile site, which has no desktop player control bar, so the button in the player does not appear; the settings open from Firefox's extensions menu.
-
-実験的な機能です。Releases から `biliweaver-firefox-v<バージョン>.zip` をダウンロードしてください。Firefox 128 以降が必要です（パソコン版と Android 版）。このパッケージはまだ Mozilla の署名を受けていないため、通常版の Firefox では一時的にしか読み込めません。パソコンでは `about:debugging` を開き、「この Firefox」から「一時的なアドオンを読み込む」を押して zip を選びます。再起動すると読み込み直しが必要です。Android で署名のないアドオンをファイルからインストールするには Firefox Nightly が必要です。Android の bilibili はモバイル版のページで、パソコン版のプレーヤーのコントロールバーがないため、プレーヤー内のボタンは表示されません。設定は Firefox の拡張機能メニューから開けます。
 
 ## 工作原理 / How it works
 
