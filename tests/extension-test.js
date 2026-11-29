@@ -401,41 +401,47 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     // not replace them during the test.
     await page.evaluate(() => {
       const fake = JSON.stringify({ speedBps: 2400000, activeThreads: 6, acceleratedBytes: 49700000, hosts: [
-        { host: "upos-hz-mirrorakam.akamaized.net", speedKBps: 2355, bytes: 9e6, requests: 3, errors: 0, inflight: 1, cooling: false },
+        { host: "upos-hz-mirrorakam-overseas-backup-edge.akamaized.net", speedKBps: 2355, bytes: 9e6, requests: 3, errors: 0, inflight: 1, cooling: false },
         { host: "upos-sz-mirroralib.bilivideo.com", speedKBps: 1434, bytes: 5e6, requests: 3, errors: 0, inflight: 1, cooling: false },
         { host: "cn-gdfs-ct-01-12.bilivideo.com", speedKBps: 571, bytes: 2e6, requests: 3, errors: 0, inflight: 0, cooling: false },
         { host: "upos-sz-mirrorali.bilivideo.com", speedKBps: 99999, bytes: 1e6, requests: 3, errors: 0, inflight: 0, cooling: false }
       ] });
       window.__fakeStats = setInterval(() => document.dispatchEvent(new CustomEvent("biliweaver:stats", { detail: fake })), 100);
     });
-    await page.click("#right .biliweaver-ctrl");
-    const panel = page.locator("#right .biliweaver-ctrl .panel");
-    await panel.waitFor({ state: "visible", timeout: 2000 });
-    await page.waitForTimeout(300);
-    const rows = await page.evaluate(() => {
-      const root = document.querySelector(".biliweaver-ctrl .biliweaver-panel-host").shadowRoot;
-      return [...root.querySelectorAll(".host-row")].map((row) => {
-        const name = row.querySelector(".marquee");
-        const speed = row.querySelector(".host-speed");
-        return { height: row.getBoundingClientRect().height, speedHeight: speed.getBoundingClientRect().height, speed: speed.textContent, truncated: name.scrollWidth > name.clientWidth };
+    // The first host name is long enough to overflow the row with any font (the Linux
+    // fonts on GitHub's runners are narrower than macOS ones). Whatever happens, the fake
+    // stats stop and the panel closes, so the next checks start from a closed panel.
+    try {
+      await page.click("#right .biliweaver-ctrl");
+      const panel = page.locator("#right .biliweaver-ctrl .panel");
+      await panel.waitFor({ state: "visible", timeout: 2000 });
+      await page.waitForTimeout(300);
+      const rows = await page.evaluate(() => {
+        const root = document.querySelector(".biliweaver-ctrl .biliweaver-panel-host").shadowRoot;
+        return [...root.querySelectorAll(".host-row")].map((row) => {
+          const name = row.querySelector(".marquee");
+          const speed = row.querySelector(".host-speed");
+          return { height: row.getBoundingClientRect().height, speedHeight: speed.getBoundingClientRect().height, speed: speed.textContent, truncated: name.scrollWidth > name.clientWidth };
+        });
       });
-    });
-    assert.equal(rows.length, 4);
-    for (const row of rows) assert.ok(row.height <= 21 && row.speedHeight <= 18, `wrapped: ${JSON.stringify(rows)}`);
-    assert.ok(rows[0].truncated, "the long akamaized host should be cut with an ellipsis");
-    await page.screenshot({ path: path.join(process.env.SHOT_DIR || __dirname, "hosts-ellipsis.png"), clip: { x: 640, y: 60, width: 340, height: 540 } });
-    const first = page.locator("#right .biliweaver-ctrl .host-row .marquee").first();
-    await first.hover();
-    await page.waitForTimeout(1200);
-    const scrolling = await page.evaluate(() => {
-      const box = document.querySelector(".biliweaver-ctrl .biliweaver-panel-host").shadowRoot.querySelector(".host-row .marquee");
-      return { on: box.classList.contains("scrolling"), animations: box.firstElementChild.getAnimations().length };
-    });
-    assert.ok(scrolling.on && scrolling.animations > 0, JSON.stringify(scrolling));
-    await page.screenshot({ path: path.join(process.env.SHOT_DIR || __dirname, "hosts-scrolling.png"), clip: { x: 640, y: 60, width: 340, height: 540 } });
-    await page.mouse.move(200, 200);
-    await page.evaluate(() => clearInterval(window.__fakeStats));
-    await page.mouse.click(200, 200);
+      assert.equal(rows.length, 4);
+      for (const row of rows) assert.ok(row.height <= 21 && row.speedHeight <= 18, `wrapped: ${JSON.stringify(rows)}`);
+      assert.ok(rows[0].truncated, `the long akamaized host should be cut with an ellipsis: ${JSON.stringify(rows[0])}`);
+      await page.screenshot({ path: path.join(process.env.SHOT_DIR || __dirname, "hosts-ellipsis.png"), clip: { x: 640, y: 60, width: 340, height: 540 } });
+      const first = page.locator("#right .biliweaver-ctrl .host-row .marquee").first();
+      await first.hover();
+      await page.waitForTimeout(1200);
+      const scrolling = await page.evaluate(() => {
+        const box = document.querySelector(".biliweaver-ctrl .biliweaver-panel-host").shadowRoot.querySelector(".host-row .marquee");
+        return { on: box.classList.contains("scrolling"), animations: box.firstElementChild.getAnimations().length };
+      });
+      assert.ok(scrolling.on && scrolling.animations > 0, JSON.stringify(scrolling));
+      await page.screenshot({ path: path.join(process.env.SHOT_DIR || __dirname, "hosts-scrolling.png"), clip: { x: 640, y: 60, width: 340, height: 540 } });
+    } finally {
+      await page.mouse.move(200, 200);
+      await page.evaluate(() => clearInterval(window.__fakeStats));
+      if (await page.locator("#right .biliweaver-ctrl .panel").isVisible()) await page.mouse.click(200, 200);
+    }
   });
 
   await check("the route self test runs from the player panel", async () => {
