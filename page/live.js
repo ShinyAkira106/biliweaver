@@ -74,10 +74,103 @@
     }, HLS_START_TIMEOUT_MS);
   }
 
+  // ---------------------------------------------------------------------------------
+  // Live P2P. bilibili's live player can share the stream with other viewers over WebRTC,
+  // which uses this computer's upload and can stall when peers come and go. With "Turn off
+  // live P2P" on, the play info says P2P is off, and the WebRTC constructor is hidden from
+  // the page, so the player's check finds no WebRTC and stays on the CDN. Viewing a live
+  // room does not need WebRTC otherwise.
+  // ---------------------------------------------------------------------------------
+  const RTC_NAMES = ["RTCPeerConnection", "webkitRTCPeerConnection"];
+  const hiddenRtc = new Map();
+  const p2pOff = () => active() && bw.settings.disableLiveP2P;
+  function applyP2P() {
+    const hide = p2pOff();
+    for (const name of RTC_NAMES) {
+      try {
+        if (hide && !hiddenRtc.has(name) && root[name]) {
+          hiddenRtc.set(name, root[name]);
+          Object.defineProperty(root, name, { value: undefined, configurable: true, writable: true });
+        } else if (!hide && hiddenRtc.has(name)) {
+          Object.defineProperty(root, name, { value: hiddenRtc.get(name), configurable: true, writable: true });
+          hiddenRtc.delete(name);
+        }
+      } catch (_error) {}
+    }
+  }
+  applyP2P();
+  bw.onSettings(applyP2P);
+
+  function turnOffP2P(playurl) {
+    const p2p = playurl?.p2p_data;
+    if (!p2p || typeof p2p !== "object") return;
+    if ("p2p" in p2p) p2p.p2p = false;
+    if ("p2p_type" in p2p) p2p.p2p_type = 0;
+    if ("m_p2p" in p2p) p2p.m_p2p = false;
+    if ("m_servers" in p2p) p2p.m_servers = null;
+  }
+
+  // ---------------------------------------------------------------------------------
+  // The hosts each live stream is offered on: a codec lists one path (base_url) and, per
+  // host, the query that signs it there (extra). A segment the player loads from one of
+  // them can be asked for on the others too.
+  // ---------------------------------------------------------------------------------
+  const MAX_ROUTE_GROUPS = 24;
+  let routeGroups = [];
+
+  function rememberRoutes(streams) {
+    const groups = [];
+    for (const stream of streams) {
+      for (const format of Array.isArray(stream?.format) ? stream.format : []) {
+        for (const codec of Array.isArray(format?.codec) ? format.codec : []) {
+          if (typeof codec?.base_url !== "string" || !Array.isArray(codec?.url_info)) continue;
+          const path = codec.base_url.split("?")[0];
+          const dir = path.slice(0, path.lastIndexOf("/") + 1);
+          const entries = [];
+          for (const info of codec.url_info) {
+            const host = util.hostOf(`https://${String(info?.host || "").replace(/^https?:\/\//, "")}`);
+            if (!host) continue;
+            const extra = String(info?.extra || "");
+            entries.push({ host, search: extra ? new URL(extra.startsWith("?") ? extra : `?${extra}`, "https://x").search : "" });
+          }
+          if (dir && entries.length > 1) groups.push({ dir, entries });
+        }
+      }
+    }
+    if (groups.length) routeGroups = groups.concat(routeGroups).slice(0, MAX_ROUTE_GROUPS);
+  }
+
+  // The same segment on the other hosts of its stream, best first.
+  function alternatesFor(url) {
+    let parsed;
+    try { parsed = new URL(url); } catch (_error) { return []; }
+    const out = [];
+    const seen = new Set([parsed.host]);
+    for (const group of routeGroups) {
+      if (!parsed.pathname.startsWith(group.dir)) continue;
+      const own = group.entries.find((entry) => entry.host === parsed.host);
+      if (!own) continue;
+      for (const entry of group.entries) {
+        if (seen.has(entry.host)) continue;
+        seen.add(entry.host);
+        const other = new URL(parsed.href);
+        other.host = entry.host;
+        // A segment signed for its own host carries that host's query; swap in the other's.
+        if (own.search && parsed.search === own.search) other.search = entry.search;
+        out.push({ url: other.href, host: entry.host });
+      }
+    }
+    return out
+      .filter((item) => hosts.usable(item.host))
+      .sort((a, b) => hostScore(b.host) - hostScore(a.host));
+  }
+
   function transformPlayInfo(data) {
     const playurl = data?.playurl_info?.playurl;
     const streams = playurl?.stream;
     if (!Array.isArray(streams) || !active()) return false;
+    if (p2pOff()) turnOffP2P(playurl);
+    rememberRoutes(streams);
     const usable = (stream) => Array.isArray(stream?.format) && stream.format.some((format) => Array.isArray(format?.codec) && format.codec.some((codec) => Array.isArray(codec?.url_info) && codec.url_info.length));
     const hlsAllowed = !hlsFailedHere();
     if (!hlsAllowed && bw.settings.preferHls) bw.guard.markHlsFallback();
@@ -182,27 +275,91 @@
     return out;
   }
 
+  // One download of one segment from one host.
+  async function loadSegment(url, signal) {
+    const host = util.hostOf(url);
+    const began = native.now();
+    hosts.get(host).inflight += 1;
+    try {
+      const response = await native.fetch(url, { credentials: "omit", mode: "cors", cache: "no-store", signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (signal?.aborted) throw util.abortError();
+      stats.addBytes(bytes.byteLength);
+      const ms = native.now() - began;
+      hosts.success(host, bytes.byteLength, ms);
+      segmentMs = segmentMs ? segmentMs * 0.7 + ms * 0.3 : ms;
+      return { bytes, status: response.status, contentType: response.headers.get("content-type") || "" };
+    } catch (error) {
+      if (signal?.aborted || error?.name === "AbortError") throw util.abortError();
+      hosts.failure(host, String(error?.message || error));
+      throw error;
+    } finally {
+      hosts.get(host).inflight -= 1;
+    }
+  }
+
+  // A segment from its own host and, with "Race live hosts" on, from the best other host
+  // of the same stream when the first is slower than segments have been lately (or
+  // fails). Whichever finishes first is used and the other is stopped.
+  const RACE_MIN_MS = 400;
+  const RACE_MAX_MS = 3000;
+  let segmentMs = 0;
+  function fetchSegment(url) {
+    return new Promise((resolve, reject) => {
+      const racers = [];
+      let settled = false;
+      let failures = 0;
+      let lastError = null;
+      let timer = null;
+      const others = bw.settings.liveRace ? alternatesFor(url) : [];
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        for (const racer of racers) racer.abort();
+        fn(value);
+      };
+      const launch = (target, release) => {
+        const controller = new AbortController();
+        racers.push(controller);
+        loadSegment(target, controller.signal).then(
+          (result) => finish(resolve, result),
+          (error) => {
+            if (error?.name !== "AbortError") lastError = error;
+            failures += 1;
+            if (failures >= racers.length && !(others.length && racers.length === 1 && !settled && raceNow())) finish(reject, lastError || error);
+          }
+        ).finally(() => release?.());
+      };
+      // A second copy on the best other host, if a connection is free right now.
+      const raceNow = () => {
+        if (settled || racers.length > 1) return false;
+        const other = others.find((item) => hosts.usable(item.host));
+        if (!other) return false;
+        const release = slots.tryAcquire();
+        if (!release) return false;
+        stats.counters.liveRaces += 1;
+        bw.log("live race", url, "→", other.host);
+        launch(other.url, release);
+        return true;
+      };
+      launch(url, null);
+      if (others.length) timer = setTimeout(raceNow, Math.min(RACE_MAX_MS, Math.max(RACE_MIN_MS, (segmentMs || 700) * 1.5)));
+    });
+  }
+
   function prefetchSegment(url) {
     if (segments.has(url)) return;
     const entry = { at: Date.now(), used: false, promise: null };
     entry.promise = (async () => {
       const release = await slots.acquire({ priority: "low" });
-      const host = util.hostOf(url);
-      const began = native.now();
-      hosts.get(host).inflight += 1;
       try {
-        const response = await native.fetch(url, { credentials: "omit", mode: "cors", cache: "no-store" });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        stats.addBytes(bytes.byteLength);
-        hosts.success(host, bytes.byteLength, native.now() - began);
-        return { bytes, status: response.status, contentType: response.headers.get("content-type") || "" };
+        return await fetchSegment(url);
       } catch (error) {
-        hosts.failure(host, String(error?.message || error));
         segments.delete(url);
         throw error;
       } finally {
-        hosts.get(host).inflight -= 1;
         release();
       }
     })();
@@ -236,5 +393,5 @@
     };
   });
 
-  bw.live = Object.freeze({ transformPlayInfo, parsePlaylist, segments, markHlsFailed, hlsFailedHere });
+  bw.live = Object.freeze({ transformPlayInfo, parsePlaylist, segments, markHlsFailed, hlsFailedHere, fetchSegment, alternatesFor });
 })(globalThis);

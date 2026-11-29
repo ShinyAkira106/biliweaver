@@ -25,6 +25,23 @@
   const MAX_ATTEMPTS = 6;
   const HEADER_TIMEOUT_MS = 8000;
   const MIN_SPEED_FOR_TIMEOUT = 24 * 1024; // bytes per second before a piece counts as stalled
+  // Right after the video starts or seeks, small pieces bring the first bytes sooner.
+  const STARTUP_PIECE = 128 * 1024;
+  // Pieces loaded ahead are sized to take about this long on a usual host here: larger on
+  // fast hosts (fewer requests), smaller on slow ones (less is lost when one breaks).
+  const PREFETCH_PIECE_MS = 2000;
+  const MAX_PREFETCH_PIECE = 4 * MB;
+  const align = (bytes) => Math.ceil(bytes / 16384) * 16384;
+
+  // The smallest piece one request may be cut into.
+  function pieceSize(kind) {
+    const floor = bw.settings.chunkKB * 1024;
+    if (kind === "urgent") return Math.min(floor, STARTUP_PIECE);
+    if (kind !== "low") return floor;
+    const speed = hosts.typicalSpeed();
+    if (speed <= 0) return Math.max(floor, MB);
+    return align(Math.min(MAX_PREFETCH_PIECE, Math.max(floor, speed * PREFETCH_PIECE_MS)));
+  }
 
   class TransferError extends Error {
     constructor(message, { hard = false, status = 0, expired = false } = {}) {
@@ -85,7 +102,9 @@
   }
 
   // ---------------------------------------------------------------------------------
-  // One HTTP request for one piece on one host.
+  // One HTTP request for one piece on one host. When the body breaks off after a checked
+  // start, the bytes that did arrive go with the error (`partial`), so the next attempt
+  // only asks for the rest.
   // ---------------------------------------------------------------------------------
   async function requestPiece(file, candidate, start, end, outerSignal) {
     const controller = new AbortController();
@@ -97,6 +116,8 @@
     const began = native.now();
     let headerTimer = setTimeout(() => controller.abort(), HEADER_TIMEOUT_MS);
     let stallTimer = null;
+    let data = null;
+    let offset = 0;
     try {
       const response = await native.fetch(candidate.url, {
         method: "GET",
@@ -134,15 +155,17 @@
       if (!file.contentType) file.contentType = response.headers.get("content-type") || "";
 
       const length = wantedEnd - start + 1;
-      const data = new Uint8Array(length);
-      let offset = 0;
+      data = new Uint8Array(length);
       const reader = response.body.getReader();
       const allowedMs = Math.max(6000, (length / MIN_SPEED_FOR_TIMEOUT) * 1000);
       stallTimer = setTimeout(() => controller.abort(), allowedMs);
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (offset + value.byteLength > length) throw new TransferError("more bytes than asked for", { hard: true });
+        if (offset + value.byteLength > length) {
+          offset = 0;
+          throw new TransferError("more bytes than asked for", { hard: true });
+        }
         data.set(value, offset);
         offset += value.byteLength;
         stats.addBytes(value.byteLength);
@@ -153,6 +176,7 @@
     } catch (error) {
       if (outerSignal?.aborted) throw util.abortError();
       const transfer = error instanceof TransferError ? error : new TransferError(controller.signal.aborted ? "timed out" : String(error?.message || error));
+      if (data && offset > 0 && !transfer.hard) transfer.partial = data.subarray(0, offset);
       if (transfer.status !== 416 && !transfer.expired) hosts.failure(host, transfer.message, { hard: transfer.hard });
       throw transfer;
     } finally {
@@ -163,11 +187,20 @@
     }
   }
 
+  const joinBytes = (head, tail) => {
+    const out = new Uint8Array(head.byteLength + tail.byteLength);
+    out.set(head, 0);
+    out.set(tail, head.byteLength);
+    return out;
+  };
+
   // A piece with retries on other hosts, and a duplicate on a second host when the first
   // one is much slower than expected (the slowest piece decides when the player gets data).
+  // Bytes that arrived before a host broke off are kept, and the retry asks for the rest.
   async function fetchPiece(file, candidates, start, end, ref, signal) {
     const tried = new Set();
     let lastError = null;
+    let head = null;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       const release = await slots.acquire(ref, signal);
       try {
@@ -177,10 +210,17 @@
           candidate = hosts.pick(candidates) || candidates[0];
         }
         tried.add(candidate.host);
-        return await hedged(file, candidates, candidate, start, end, signal, tried);
+        const from = start + (head ? head.byteLength : 0);
+        const rest = await hedged(file, candidates, candidate, from, end, signal, tried, ref.priority === "urgent");
+        return head ? joinBytes(head, rest) : rest;
       } catch (error) {
         if (signal?.aborted || error?.name === "AbortError") throw util.abortError();
         if (error?.status === 416 || error?.expired) throw error;
+        if (error?.partial?.byteLength) {
+          head = head ? joinBytes(head, error.partial) : error.partial;
+          stats.counters.resumedPieces += 1;
+          bw.log("resume", file.key, start, "from", start + head.byteLength);
+        }
         lastError = error;
       } finally {
         release();
@@ -189,12 +229,13 @@
     throw lastError || new TransferError("no host could serve this range");
   }
 
-  function hedged(file, candidates, candidate, start, end, signal, tried) {
+  function hedged(file, candidates, candidate, start, end, signal, tried, urgent = false) {
     return new Promise((resolve, reject) => {
       const racers = [];
       let settled = false;
       let failures = 0;
       let timer = null;
+      let partial = null;
       const finish = (fn, value) => {
         if (settled) return;
         settled = true;
@@ -212,7 +253,12 @@
           (data) => finish(resolve, data),
           (error) => {
             failures += 1;
-            if (failures >= racers.length) finish(reject, error);
+            // Of the copies that broke off, the one that got furthest is kept.
+            if (error?.partial && (!partial || error.partial.byteLength > partial.byteLength)) partial = error.partial;
+            if (failures >= racers.length) {
+              if (partial && error && typeof error === "object") error.partial = partial;
+              finish(reject, error);
+            }
           }
         ).finally(() => {
           signal?.removeEventListener("abort", onAbort);
@@ -222,6 +268,8 @@
       launch(candidate, null);
       const speed = Math.max(hosts.get(candidate.host).speed, 0.2); // bytes per ms; 0.2 ≈ 200 KB/s
       const expectedMs = (end - start + 1) / speed;
+      // The player is waiting at startup, so a backup copy starts much sooner then.
+      const delay = urgent ? Math.min(4000, expectedMs * 1.5 + 400) : Math.min(15000, expectedMs * 2.5 + 1200);
       timer = setTimeout(() => {
         if (settled) return;
         const other = hosts.pick(candidates, new Set([...tried]));
@@ -231,7 +279,7 @@
         tried.add(other.host);
         bw.log("hedge", file.key, start, end, candidate.host, "→", other.host);
         launch(other, release);
-      }, Math.min(15000, expectedMs * 2.5 + 1200));
+      }, delay);
       signal?.addEventListener("abort", () => finish(reject, util.abortError()), { once: true });
     });
   }
@@ -278,11 +326,14 @@
   }
 
   // The pieces that make up [start, end]: cached or loading entries where they exist, new
-  // ones for the gaps between them.
+  // ones for the gaps between them. A gap is cut into as many pieces as there are threads
+  // right now (fewer after rate limiting); at startup one thread is left free so a backup
+  // copy of a slow piece can start at once.
   function plan(file, candidates, start, end, priority) {
     const pieces = [];
-    const threads = bw.settings.threads;
-    const minChunk = bw.settings.chunkKB * 1024;
+    const available = bw.guard.threads();
+    const threads = priority === "urgent" ? Math.max(1, available - 1) : available;
+    const minChunk = pieceSize(priority);
     let position = start;
     while (position <= end) {
       const entry = findEntry(file, position);
@@ -344,7 +395,7 @@
       const entry = findEntry(file, position);
       if (entry) { position = entry.end + 1; continue; }
       const gapEnd = Math.min(limit, nextEntryStart(file, position) - 1);
-      const size = Math.max(bw.settings.chunkKB * 1024, 1024 * 1024);
+      const size = pieceSize("low");
       for (let pieceStart = position; pieceStart <= gapEnd; pieceStart += size) {
         createEntry(file, candidates, pieceStart, Math.min(gapEnd, pieceStart + size - 1), "low");
       }
@@ -365,7 +416,7 @@
       signal?.removeEventListener("abort", onAbort);
       for (const entry of used) {
         entry.waiters -= 1;
-        if (aborting && entry.waiters <= 0 && !entry.done && entry.ref.priority === "high") {
+        if (aborting && entry.waiters <= 0 && !entry.done && entry.ref.priority !== "low") {
           entry.controller.abort();
           dropEntry(file, entry);
         }
@@ -375,12 +426,18 @@
     const onAbort = () => releaseAll(true);
     if (signal?.aborted) throw util.abortError();
     signal?.addEventListener("abort", onAbort, { once: true });
+    // The first request for a file, and one that does not follow on from the last (a
+    // seek), is what the player is stalled on: it goes ahead of everything else, in
+    // smaller pieces. One already in the cache needs none of that.
+    const cached = findEntry(file, start);
+    const startup = (file.lastEnd === undefined || start !== file.lastEnd + 1) && !cached?.done;
+    const priority = startup ? "urgent" : "high";
     const adopt = (pieces) => {
       for (const piece of pieces) {
         piece.entry.waiters += 1;
         piece.entry.lastUse = Date.now();
         if (piece.entry.done) stats.counters.cacheHits += 1;
-        else slots.boost(piece.entry.ref);
+        else slots.boost(piece.entry.ref, priority);
         used.push(piece.entry);
       }
       return pieces;
@@ -389,8 +446,9 @@
     let pieces = [];
     if (file.total === null) {
       // The size is unknown until one host answers; ask for the first piece alone.
-      const probeEnd = end === null ? start + bw.settings.chunkKB * 1024 - 1 : Math.min(end, start + bw.settings.chunkKB * 1024 - 1);
-      const first = adopt(plan(file, candidates, start, probeEnd, "high"));
+      const probe = pieceSize(priority);
+      const probeEnd = end === null ? start + probe - 1 : Math.min(end, start + probe - 1);
+      const first = adopt(plan(file, candidates, start, probeEnd, priority));
       try {
         await Promise.all(first.map((piece) => piece.entry.promise));
         if (file.total === null) throw new TransferError("server did not report the file size");
@@ -406,7 +464,8 @@
     }
     const last = Math.min(end === null ? file.total - 1 : end, file.total - 1);
     const covered = pieces.reduce((sum, piece) => sum + Math.min(piece.length, piece.entry.end - piece.entry.start + 1 - piece.from), 0);
-    if (start + covered <= last) pieces = pieces.concat(adopt(plan(file, candidates, start + covered, last, "high")));
+    if (start + covered <= last) pieces = pieces.concat(adopt(plan(file, candidates, start + covered, last, priority)));
+    file.lastEnd = last;
     prefetchAfter(file, candidates, start, last, last - start + 1);
     stats.counters.acceleratedRequests += 1;
 

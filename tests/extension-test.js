@@ -354,6 +354,21 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     await options.close();
   });
 
+  await check("the new switches for threads and live rooms are on the settings page and save", async () => {
+    const options = await context.newPage();
+    await worker.evaluate(() => chrome.storage.sync.set({ language: "en" }));
+    await options.goto(`chrome-extension://${extensionId}/options/options.html#video`);
+    const auto = options.locator("button.switch[aria-label='Add threads automatically (experimental)']");
+    assert.equal(await auto.getAttribute("aria-checked"), "false", "off by default");
+    await auto.click();
+    await page.waitForFunction(() => window.__biliweaver.settings.autoThreads === true, null, { timeout: 3000 });
+    await options.goto(`chrome-extension://${extensionId}/options/options.html#live`);
+    assert.equal(await options.locator("button.switch[aria-label='Race live hosts']").getAttribute("aria-checked"), "true", "racing is on by default");
+    assert.equal(await options.locator("button.switch[aria-label='Turn off live P2P (experimental)']").getAttribute("aria-checked"), "false");
+    await worker.evaluate(() => chrome.storage.sync.set({ language: "auto", autoThreads: false }));
+    await options.close();
+  });
+
   await check("the About page names the author, links GitHub and shows the copyright in each language", async () => {
     const about = await context.newPage();
     await about.setViewportSize({ width: 1400, height: 900 });
@@ -564,7 +579,9 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     await context.route("https://www.bilibili.com/video/BV1srv", (route) => route.fulfill({ status: 302, headers: { location: "https://www.bilibili.com/zh-Hans/video/BV1srv" } }));
     await context.route("https://www.bilibili.com/zh-Hans/video/BV1srv", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html><title>srv</title>" }));
     await intl.waitForTimeout(16000);
-    await intl.goto("https://www.bilibili.com/zh-Hans/video/BV1srv");
+    // The page is bounced on purpose, so its load event may never come; the address is
+    // what counts once the bouncing has stopped.
+    await intl.goto("https://www.bilibili.com/zh-Hans/video/BV1srv", { waitUntil: "commit" });
     await intl.waitForTimeout(2500);
     assert.equal(new URL(intl.url()).pathname, "/zh-Hans/video/BV1srv");
     await worker.evaluate(() => chrome.storage.sync.set({ blockIntl: false }));
@@ -610,6 +627,19 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     assert.equal(answer.mark, "1");
     assert.equal(answer.text, "segment 42.m4s");
     assert.equal(liveHits.filter((url) => url.endsWith("/42.m4s")).length, 1, "segment should be downloaded once");
+  });
+
+  await check("turning off live P2P hides WebRTC from a live room, and only there", async () => {
+    assert.equal(await live.evaluate(() => typeof window.RTCPeerConnection), "function", "on by default");
+    await worker.evaluate(() => chrome.storage.sync.set({ disableLiveP2P: true }));
+    await live.waitForFunction(() => window.RTCPeerConnection === undefined, null, { timeout: 3000 });
+    // The setting is read before the page's own code runs on the next load.
+    await live.reload();
+    await live.waitForFunction(() => window.__biliweaver?.isReady === true);
+    assert.equal(await live.evaluate(() => window.RTCPeerConnection), undefined);
+    assert.equal(await page.evaluate(() => typeof window.RTCPeerConnection), "function", "video pages keep WebRTC");
+    await worker.evaluate(() => chrome.storage.sync.set({ disableLiveP2P: false }));
+    await live.waitForFunction(() => typeof window.RTCPeerConnection === "function", null, { timeout: 3000 });
   });
 
   await check("no page errors", async () => assert.deepEqual(errors, []));

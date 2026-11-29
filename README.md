@@ -171,6 +171,38 @@ The extension doesn't update itself, so each time the full settings page opens i
 
 自動更新はされないため、設定画面を開くたびに GitHub で新しいバージョンを確認し、あれば画面上部にダウンロードリンクを表示します。
 
+### 起播优先和断点续传 / Startup first and resuming pieces / 再生開始の優先と途中からの再開
+
+刚打开视频或者拖动进度条之后，播放器等的那一段会排在所有下载前面，按更小的分片下载，还会留一个线程，给慢的分片马上在另一台主机上补一份。分片下载到一半断开时，已经收到的部分会保留，重试只下载剩下的部分。被限流降低线程数以后，一段请求只切成当前能同时下载的份数；提前下载的分片在快的主机上更大、在慢的主机上更小。
+
+Right after a video opens or seeks, the part the player is waiting for goes ahead of every other download, in smaller pieces, with one thread kept free so a slow piece gets a backup copy on another host at once. When a piece breaks off halfway, the bytes already received are kept and the retry fetches only the rest. After rate limiting lowers the threads, a request is cut into only as many pieces as can download at once, and pieces loaded ahead are larger on fast hosts and smaller on slow ones.
+
+動画を開いた直後やシークした直後は、プレーヤーが待っている部分を他のどのダウンロードよりも先に、小さめの分割で取得します。スレッドを 1 つ空けておき、遅い分割はすぐに別のホストで予備を取得します。分割が途中で切れた場合は受信済みの部分を残し、再試行では残りだけを取得します。レート制限でスレッドが減ったときは同時に取得できる数だけに分割し、先読みの分割は速いホストでは大きく、遅いホストでは小さくします。
+
+### 自动增加线程 / Add threads automatically / スレッドを自動で増やす
+
+实验性功能，默认关闭。下载一直在排队时，每次多加一档线程试 15 秒，速度明显变快才保留，最多加到设置值的两倍；没有效果就退回，几分钟内不再尝试。遇到限流会马上退回。线程被自动增加时，面板里会显示当前的线程数。
+
+Experimental and off by default. When downloads keep waiting in line, one more step of threads is tried for 15 seconds and kept only if the speed clearly rises, up to twice the setting; a step that does not help is undone and not tried again for a few minutes. Rate limiting takes it back at once. While threads are raised, the panel shows how many.
+
+実験的な機能で、既定ではオフです。ダウンロードが待ち続けているとき、スレッドを 1 段階増やして 15 秒試し、速度がはっきり上がった場合だけ残します。上限は設定値の 2 倍です。効果がなければ元に戻し、数分間は再び試しません。制限を受けるとすぐに戻します。スレッドを増やしている間は、パネルに現在の数を表示します。
+
+### 直播多线路竞速和关闭直播 P2P / Racing live hosts and turning off live P2P / ライブの複数ホスト競争と P2P のオフ
+
+“直播多线路竞速”默认打开：某个 HLS 分片比平时慢或者下载失败时，会马上从同一路直播的另一台主机再下载一份，谁先完成用谁。“关闭直播 P2P”是实验性功能，默认关闭：打开后，直播播放器不再和其他观众互传数据，只从 CDN 下载，可以省下上传带宽，也能避开 P2P 节点来回变动造成的卡顿，刷新直播间后生效。
+
+"Race live hosts" is on by default: when an HLS segment is slower than usual or fails, a second copy starts at once on another host of the same stream, and whichever finishes first is used. "Turn off live P2P" is experimental and off by default: when on, the live player stops sharing the stream with other viewers and downloads from the CDN only, which saves upload bandwidth and avoids stalls when peers come and go. It takes effect after the room reloads.
+
+「ライブを複数ホストで競争」は既定でオンです。HLS セグメントがいつもより遅いか失敗したとき、同じ配信の別ホストからすぐにもう 1 つ取得し、先に終わった方を使います。「ライブの P2P をオフ」は実験的な機能で、既定ではオフです。オンにすると、ライブプレーヤーは他の視聴者とデータをやり取りせず CDN からだけ取得します。アップロード帯域を節約し、P2P の相手の入れ替わりによる途切れを避けます。配信ページを再読み込みすると有効になります。
+
+### Firefox 和安卓版 Firefox / Firefox and Firefox for Android / Firefox と Android 版 Firefox
+
+实验性。从 Releases 下载 `biliweaver-firefox-v版本号.zip`，需要 Firefox 128 或更新的版本（电脑版和安卓版都可以）。这个安装包还没有经过 Mozilla 签名，正式版 Firefox 只能临时加载：在电脑上打开 `about:debugging`，选“此 Firefox”，点“临时载入附加组件”，选择 zip 文件，重启浏览器后需要重新加载。安卓版需要 Firefox Nightly 才能从文件安装未签名的扩展。安卓版的 B 站是手机网页，没有电脑版的播放器控制栏，所以看不到播放器里的按钮，可以从 Firefox 的扩展菜单打开设置。
+
+Experimental. Download `biliweaver-firefox-v<version>.zip` from Releases; Firefox 128 or newer is required, on desktop or Android. The package is not signed by Mozilla yet, so release Firefox can only load it temporarily: on a computer, open `about:debugging`, choose "This Firefox", click "Load Temporary Add-on" and pick the zip; it has to be loaded again after a restart. On Android, installing an unsigned add-on from a file needs Firefox Nightly. bilibili on Android is the mobile site, which has no desktop player control bar, so the button in the player does not appear; the settings open from Firefox's extensions menu.
+
+実験的な機能です。Releases から `biliweaver-firefox-v<バージョン>.zip` をダウンロードしてください。Firefox 128 以降が必要です（パソコン版と Android 版）。このパッケージはまだ Mozilla の署名を受けていないため、通常版の Firefox では一時的にしか読み込めません。パソコンでは `about:debugging` を開き、「この Firefox」から「一時的なアドオンを読み込む」を押して zip を選びます。再起動すると読み込み直しが必要です。Android で署名のないアドオンをファイルからインストールするには Firefox Nightly が必要です。Android の bilibili はモバイル版のページで、パソコン版のプレーヤーのコントロールバーがないため、プレーヤー内のボタンは表示されません。設定は Firefox の拡張機能メニューから開けます。
+
 ## 工作原理 / How it works
 
 <p align="center">
@@ -197,9 +229,9 @@ The mirror host list is in `shared/settings.js`. Hosts that do not answer are pa
 
 ## 开发 / Development
 
-项目没有任何依赖。`node scripts/build.mjs` 生成 `dist/biliweaver/`（可以直接加载）和 `dist/biliweaver-v版本号.zip`。`node tests/engine-test.mjs` 在 Node 里用模拟的 CDN 测试下载引擎；`node tests/extension-test.js dist/biliweaver` 用 Playwright 把扩展加载进 Chromium，用模拟的 B 站页面和 CDN 做端到端测试。 README 里的截图由 `node scripts/screenshots.js`、`node scripts/hover-gif.js` 和 `node scripts/how-it-works.js` 生成，背景是示意播放器，数值是示例。
+项目没有任何依赖。`node scripts/build.mjs` 生成 `dist/biliweaver/`（可以直接加载）和 `dist/biliweaver-v版本号.zip`。构建时还会生成 Firefox 版本 `dist/biliweaver-firefox/` 和 `dist/biliweaver-firefox-v版本号.zip`，`node tests/firefox-test.mjs` 检查它。`node tests/engine-test.mjs` 在 Node 里用模拟的 CDN 测试下载引擎；`node tests/extension-test.js dist/biliweaver` 用 Playwright 把扩展加载进 Chromium，用模拟的 B 站页面和 CDN 做端到端测试。 README 里的截图由 `node scripts/screenshots.js`、`node scripts/hover-gif.js` 和 `node scripts/how-it-works.js` 生成，背景是示意播放器，数值是示例。
 
-There are no dependencies. `node scripts/build.mjs` produces `dist/biliweaver/` (ready to load) and `dist/biliweaver-v<version>.zip`. `node tests/engine-test.mjs` tests the download engine in Node against a simulated CDN; `node tests/extension-test.js dist/biliweaver` loads the extension into Chromium with Playwright and runs end to end tests against simulated bilibili pages and CDN hosts. The README images come from `node scripts/screenshots.js`, `node scripts/hover-gif.js` and `node scripts/how-it-works.js`; the player is a drawn mock and the numbers are examples.
+There are no dependencies. `node scripts/build.mjs` produces `dist/biliweaver/` (ready to load) and `dist/biliweaver-v<version>.zip`. The build also writes the Firefox version to `dist/biliweaver-firefox/` and `dist/biliweaver-firefox-v<version>.zip`, which `node tests/firefox-test.mjs` checks. `node tests/engine-test.mjs` tests the download engine in Node against a simulated CDN; `node tests/extension-test.js dist/biliweaver` loads the extension into Chromium with Playwright and runs end to end tests against simulated bilibili pages and CDN hosts. The README images come from `node scripts/screenshots.js`, `node scripts/hover-gif.js` and `node scripts/how-it-works.js`; the player is a drawn mock and the numbers are examples.
 
 ```text
 manifest.json        扩展清单 / extension manifest
@@ -218,6 +250,9 @@ page/selftest.js     线路自检 / route self test
 content/relay.js     页面和扩展之间的桥 / bridge between page and extension
 content/player-button.js  播放器控制栏里的按钮和面板 / control bar button and panel
 popup/               工具栏弹窗 / toolbar popup
+tests/               引擎、浏览器和 Firefox 测试 / engine, browser and Firefox tests
+.github/workflows/   推送时测试，打标签时打包 / tests on push, zip on tags
+CHANGELOG.md         各版本更新记录 / changes in each version
 docs/images/          README 截图和示意图 / README screenshots and diagram
 ```
 

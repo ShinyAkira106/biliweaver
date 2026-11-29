@@ -21,6 +21,7 @@ const SECTIONS = [
   ] },
   { id: "video", nav: "navVideo", rows: [
     { key: "threads", type: "select", number: true, title: "threads", desc: "threadsDesc", options: () => Settings.THREAD_CHOICES.map((value) => [value, String(value)]) },
+    { key: "autoThreads", type: "switch", title: "autoThreads", desc: "autoThreadsDesc" },
     { key: "chunkKB", type: "select", number: true, title: "chunk", desc: "chunkDesc", options: () => Settings.CHUNK_CHOICES_KB.map((value) => [value, value >= 1024 ? `${value / 1024} MB` : `${value} KB`]) },
     { key: "prefetch", type: "switch", title: "prefetch", desc: "prefetchDesc" },
     { key: "audio", type: "switch", title: "audio", desc: "audioDesc" },
@@ -35,7 +36,9 @@ const SECTIONS = [
   ] },
   { id: "live", nav: "navLive", rows: [
     { key: "live", type: "switch", title: "live", desc: "liveDesc" },
-    { key: "preferHls", type: "switch", title: "preferHls", desc: "preferHlsDesc" }
+    { key: "preferHls", type: "switch", title: "preferHls", desc: "preferHlsDesc" },
+    { key: "liveRace", type: "switch", title: "liveRace", desc: "liveRaceDesc" },
+    { key: "disableLiveP2P", type: "switch", title: "disableLiveP2P", desc: "disableLiveP2PDesc" }
   ] },
   { id: "status", nav: "navStatus", rows: [{ type: "status" }] },
   { id: "data", nav: "navData", rows: [
@@ -319,6 +322,9 @@ function collectDiagnostics() {
           cacheHits: stats.cacheHits,
           fallbacks: stats.fallbacks,
           liveSegments: stats.liveSegments,
+          resumedPieces: stats.resumedPieces,
+          liveRaces: stats.liveRaces,
+          protection: stats.protection || null,
           hosts: stats.hosts,
           recentErrors: (stats.recentErrors || []).map((error) => ({ ...error, at: new Date(error.at).toISOString() }))
         }));

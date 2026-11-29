@@ -48,6 +48,9 @@ async function fakeFetch(input, init = {}) {
   }
   const body = fileBytes.slice(start, end + 1);
   const bps = behaviour.bps ?? 200 * 1024 * 1024;
+  // cutAfter: the connection breaks once that many bytes are sent (cuts: how many times).
+  const cut = behaviour.cutAfter && (behaviour.cuts ?? Infinity) > 0;
+  if (cut && behaviour.cuts !== undefined) behaviour.cuts -= 1;
   const stream = new ReadableStream({
     async start(controller) {
       const step = 64 * 1024;
@@ -56,6 +59,11 @@ async function fakeFetch(input, init = {}) {
         const part = body.slice(offset, offset + step);
         await sleep((part.length / bps) * 1000);
         controller.enqueue(part);
+        if (cut && offset + part.length >= behaviour.cutAfter) {
+          await sleep(10);
+          controller.error(new TypeError("network error"));
+          return;
+        }
       }
       controller.close();
     }
@@ -92,6 +100,7 @@ const context = vm.createContext({
   ProgressEvent: class ProgressEvent extends Event { constructor(type, init = {}) { super(type); Object.assign(this, init); } },
   fetch: fakeFetch,
   XMLHttpRequest: FakeXHR,
+  RTCPeerConnection: class FakeRTCPeerConnection {},
   location: { href: "https://www.bilibili.com/video/BV1test", hostname: "www.bilibili.com" },
   localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: (key) => storage.delete(key) },
   document: new EventTarget(),
@@ -212,7 +221,11 @@ test("a very slow host is raced by a second one", async () => {
   const began = Date.now();
   same(await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-524287" } })), 0, 524287);
   assert.ok(Date.now() - began < 6000, `took ${Date.now() - began} ms`);
-  assert.deepEqual(requests.map((item) => item.host), ["upos-sz-mirrorcos.bilivideo.com", "upos-sz-mirrorali.bilivideo.com"]);
+  // At startup the range comes as a small first piece and the rest; each one that went to
+  // the slow host was raced on the fast one.
+  const order = requests.map((item) => item.host);
+  assert.equal(order[0], "upos-sz-mirrorcos.bilivideo.com");
+  for (let i = 0; i < order.length; i += 2) assert.deepEqual(order.slice(i, i + 2), ["upos-sz-mirrorcos.bilivideo.com", "upos-sz-mirrorali.bilivideo.com"], JSON.stringify(order));
 });
 
 test("aborting the request rejects with AbortError", async () => {
@@ -540,6 +553,201 @@ test("international addresses lead to the same page on the mainland site", async
     ["not a url", ""]
   ];
   for (const [input, expected] of cases) assert.equal(mainlandUrl(input), expected, input);
+});
+
+// Requests to hosts the simulated CDN really serves (others fail and are retried elsewhere).
+const served = (list) => list.filter((item) => cdn[item.host] && !cdn[item.host].status);
+const rangeOf = (item) => {
+  const match = /bytes=(\d+)-(\d+)/.exec(item.range || "");
+  return match ? { start: Number(match[1]), end: Number(match[2]), size: Number(match[2]) - Number(match[1]) + 1 } : null;
+};
+
+test("after rate limiting, a request is cut into as many pieces as threads remain", async () => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn(healthy());
+  setSettings({ prefetch: false, threads: 8 });
+  await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-131071" } }));
+  for (let i = 0; i < 3; i += 1) bw.guard.rateLimited("upos-sz-mirrorali.bilivideo.com", 429);
+  assert.equal(bw.guard.threads(), 4);
+  const before = requests.length;
+  same(await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=131072-4325375" } })), 131072, 4325375);
+  assert.equal(served(requests.slice(before)).length, 4, "four threads, four pieces (not eight that wait in line)");
+  bw.guard.reset();
+  setSettings({});
+});
+
+test("a piece that breaks off goes on from the byte it reached", async () => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn({
+    "upos-sz-mirrorcos.bilivideo.com": { cutAfter: 300 * 1024 },
+    "upos-sz-mirrorali.bilivideo.com": {}
+  });
+  setSettings({ prefetch: false, cdn: "original", threads: 2 });
+  bw.vod.scan(playurlAnswer);
+  bw.hosts.success("upos-sz-mirrorcos.bilivideo.com", 10 * 1024 * 1024, 100);
+  bw.hosts.success("upos-sz-mirrorali.bilivideo.com", 1024 * 1024, 100);
+  bw.hosts.failure("cn-backup-01.bilivideo.com", "test");
+  // Known size, so the range is one ordinary piece.
+  bw.transfer._files.set(bw.util.fileKey(mediaUrl), { key: bw.util.fileKey(mediaUrl), total: FILE_SIZE, contentType: "video/mp4", entries: [], lastUse: Date.now(), lastEnd: 1048575 });
+  const resumed = bw.stats.counters.resumedPieces;
+  same(await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=1048576-1572863" } })), 1048576, 1572863);
+  const ranges = requests.map((item) => ({ host: item.host, ...rangeOf(item) }));
+  assert.equal(ranges.length, 2, JSON.stringify(ranges));
+  assert.equal(ranges[0].host, "upos-sz-mirrorcos.bilivideo.com");
+  assert.equal(ranges[1].host, "upos-sz-mirrorali.bilivideo.com");
+  assert.ok(ranges[1].start > 1048576 && ranges[1].start <= 1048576 + 320 * 1024, `the retry starts where the break was, not at the piece start: ${ranges[1].start}`);
+  assert.equal(ranges[1].end, 1572863);
+  assert.equal(bw.stats.counters.resumedPieces, resumed + 1);
+  setSettings({});
+});
+
+test("the first request and a seek go ahead of everything else, in small pieces", async () => {
+  // The queue: urgent first, then high, then low.
+  await fresh();
+  bw.guard.reset();
+  setSettings({ threads: 2 });
+  const held = [await bw.slots.acquire({ priority: "high" }), await bw.slots.acquire({ priority: "high" })];
+  const order = [];
+  const waits = [["low", { priority: "low" }], ["high", { priority: "high" }], ["urgent", { priority: "urgent" }]]
+    .map(([name, ref]) => bw.slots.acquire(ref).then((release) => { order.push(name); release(); }));
+  held.forEach((release) => release());
+  await Promise.all(waits);
+  assert.deepEqual(order, ["urgent", "high", "low"]);
+
+  await fresh();
+  resetCdn(healthy());
+  setSettings({ prefetch: false, threads: 4 });
+  await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-1048575" } }));
+  const startup = served(requests).map(rangeOf);
+  assert.deepEqual(startup[0], { start: 0, end: 131071, size: 131072 }, "a small first piece tells the size soonest");
+  assert.equal(startup.length, 4, "the rest in three pieces, one thread left free for a backup copy");
+  let before = requests.length;
+  await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=1048576-2097151" } }));
+  assert.deepEqual(served(requests.slice(before)).map((item) => rangeOf(item).size), [524288, 524288], "playing on: ordinary pieces");
+  before = requests.length;
+  same(await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=6291456-7340031" } })), 6291456, 7340031);
+  assert.equal(served(requests.slice(before)).length, 3, "a seek is urgent again");
+  assert.ok(served(requests.slice(before)).every((item) => rangeOf(item).size < 524288));
+  setSettings({});
+});
+
+test("pieces loaded ahead follow the host speed", async () => {
+  const key = bw.util.fileKey(mediaUrl);
+  const prefetchSizes = async (bytes, ms) => {
+    await fresh();
+    bw.guard.reset();
+    resetCdn(healthy());
+    setSettings({ prefetch: true, bufferSeconds: 45 });
+    withVideo({ isConnected: true, currentTime: 0, duration: 600 });
+    bw.media.update(false);
+    bw.media.setBitrate(key, 400 * 1024 * 8);
+    for (const host of Object.keys(healthy())) bw.hosts.success(host, bytes, ms);
+    await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-1048575" } }));
+    for (let i = 0; i < 80 && bw.slots.inUse + bw.slots.queued; i += 1) await sleep(25);
+    return requests.map(rangeOf).filter((range) => range && range.start >= 1048576).map((range) => range.size);
+  };
+  const fast = await prefetchSizes(10 * 1024 * 1024, 1000);
+  assert.ok(Math.max(...fast) > 2 * 1024 * 1024, `fast hosts get large pieces: ${fast}`);
+  const slow = await prefetchSizes(256 * 1024, 2000);
+  assert.ok(slow.length > 6 && Math.max(...slow) <= 512 * 1024, `slow hosts get small pieces: ${slow}`);
+  delete context.document.querySelector;
+  setSettings({});
+  await fresh();
+});
+
+test("threads step up only while it helps, and step back after rate limiting", () => {
+  // Synchronous on purpose, so the engine's own once a second tick cannot interleave.
+  bw.guard.reset();
+  let now = Date.now() + 60 * 60 * 1000;
+  const tickWindow = (speedBps, busy) => {
+    for (let i = 0; i < 15; i += 1) { now += 1000; bw.guard.autoTick({ now, speedBps, busy }); }
+  };
+  setSettings({ threads: 8, autoThreads: false });
+  bw.guard.autoTick({ now, speedBps: 1000, busy: true });
+  tickWindow(1000, true);
+  assert.equal(bw.guard.threads(), 8, "off: the setting stays");
+  setSettings({ threads: 8, autoThreads: true });
+  bw.guard.autoTick({ now, speedBps: 1000, busy: true });
+  tickWindow(1000, true);
+  assert.equal(bw.guard.threads(), 12, "requests kept waiting: one step up");
+  assert.equal(bw.guard.snapshot().autoThreads, 12);
+  tickWindow(1200, true);
+  assert.equal(bw.guard.threads(), 12, "the speed rose, so the step stays");
+  tickWindow(1300, true);
+  assert.equal(bw.guard.threads(), 16, "next step, capped at twice the setting");
+  tickWindow(1300, true);
+  assert.equal(bw.guard.threads(), 12, "no gain: the step is undone");
+  tickWindow(5000, true);
+  assert.equal(bw.guard.threads(), 12, "and no new step for a while");
+  tickWindow(5000, false);
+  assert.equal(bw.guard.threads(), 8, "nothing waiting: steps go back");
+  bw.guard.autoTick({ now, speedBps: 1000, busy: true });
+  tickWindow(1000, true);
+  assert.equal(bw.guard.threads(), 8, "still on hold after the undone step");
+  bw.guard.reset();
+  bw.guard.autoTick({ now, speedBps: 1000, busy: true });
+  tickWindow(1000, true);
+  assert.equal(bw.guard.threads(), 12);
+  for (let i = 0; i < 3; i += 1) bw.guard.rateLimited("upos-sz-mirrorali.bilivideo.com", 429);
+  assert.equal(bw.guard.threads(), 6, "rate limiting halves from the raised count and drops the added threads");
+  assert.equal(bw.guard.snapshot().autoThreads, null);
+  bw.guard.reset();
+  setSettings({});
+});
+
+const LIVE_PATH = "/live-bvc/1/live_1_bluray/";
+const livePlayInfo = (p2p = true) => ({ playurl_info: { playurl: {
+  p2p_data: { p2p, p2p_type: 3, m_p2p: p2p, m_servers: ["peer.example.com"] },
+  stream: [{ protocol_name: "http_hls", format: [{ format_name: "fmp4", codec: [{
+    base_url: `${LIVE_PATH}index.m3u8?`,
+    url_info: [{ host: "https://live-a.example.com", extra: "?sig=a" }, { host: "https://live-b.example.com", extra: "?sig=b" }]
+  }] }] }]
+} } });
+
+test("a slow live segment is raced on another host of the same stream", async () => {
+  await fresh();
+  bw.guard.reset();
+  setSettings({});
+  resetCdn({ "live-a.example.com": { latency: 4000, size: 300000 }, "live-b.example.com": { size: 300000 } });
+  bw.live.transformPlayInfo(livePlayInfo());
+  const segment = `https://live-a.example.com${LIVE_PATH}100.m4s?sig=a`;
+  assert.equal(JSON.stringify(bw.live.alternatesFor(segment).map((item) => item.url)), JSON.stringify([`https://live-b.example.com${LIVE_PATH}100.m4s?sig=b`]));
+  const began = Date.now();
+  const result = await bw.live.fetchSegment(segment);
+  assert.equal(result.bytes.byteLength, 300000);
+  assert.ok(Date.now() - began < 2500, `took ${Date.now() - began} ms`);
+  assert.ok(nativeCalls.includes(`https://live-b.example.com${LIVE_PATH}100.m4s?sig=b`), "the other host is asked with its own signature");
+  // A failing host hands over to the other at once; with racing off, it does not.
+  resetCdn({ "live-a.example.com": { status: 502 }, "live-b.example.com": { size: 300000 } });
+  bw.hosts.reset();
+  assert.equal((await bw.live.fetchSegment(`https://live-a.example.com${LIVE_PATH}101.m4s?sig=a`)).bytes.byteLength, 300000);
+  setSettings({ liveRace: false });
+  bw.hosts.reset();
+  resetCdn({ "live-a.example.com": { status: 502 }, "live-b.example.com": { size: 300000 } });
+  await assert.rejects(bw.live.fetchSegment(`https://live-a.example.com${LIVE_PATH}102.m4s?sig=a`));
+  assert.deepEqual(requests.map((item) => item.host), ["live-a.example.com"]);
+  bw.hosts.reset();
+  setSettings({});
+});
+
+test("turning off live P2P hides WebRTC and says so in the play info", async () => {
+  setSettings({});
+  const original = context.RTCPeerConnection;
+  const kept = livePlayInfo();
+  bw.live.transformPlayInfo(kept);
+  assert.equal(kept.playurl_info.playurl.p2p_data.p2p, true, "off by default: P2P untouched");
+  assert.equal(context.RTCPeerConnection, original);
+  setSettings({ disableLiveP2P: true });
+  assert.equal(context.RTCPeerConnection, undefined);
+  const info = livePlayInfo();
+  bw.live.transformPlayInfo(info);
+  assert.deepEqual({ ...info.playurl_info.playurl.p2p_data }, { p2p: false, p2p_type: 0, m_p2p: false, m_servers: null });
+  setSettings({ disableLiveP2P: true, live: false });
+  assert.equal(context.RTCPeerConnection, original, "live acceleration off: WebRTC is back");
+  setSettings({});
+  assert.equal(context.RTCPeerConnection, original);
 });
 
 let failed = 0;

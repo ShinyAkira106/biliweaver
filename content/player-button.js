@@ -519,16 +519,16 @@
 
   // Hovering a truncated line scrolls it: the distance is how much does not fit, and the
   // speed stays about the same whatever the length.
+  function startMarquee(box) {
+    if (!box || box.classList.contains("scrolling")) return;
+    const overflow = box.scrollWidth - box.clientWidth;
+    if (overflow <= 1) return;
+    box.style.setProperty("--shift", `${-overflow - 2}px`);
+    box.style.setProperty("--duration", `${Math.max(1.2, overflow / 28).toFixed(2)}s`);
+    box.classList.add("scrolling");
+  }
   function wireMarquee(root) {
-    root.addEventListener("mouseover", (event) => {
-      const box = event.target.closest?.(".marquee");
-      if (!box || box.classList.contains("scrolling")) return;
-      const overflow = box.scrollWidth - box.clientWidth;
-      if (overflow <= 1) return;
-      box.style.setProperty("--shift", `${-overflow - 2}px`);
-      box.style.setProperty("--duration", `${Math.max(1.2, overflow / 28).toFixed(2)}s`);
-      box.classList.add("scrolling");
-    });
+    root.addEventListener("mouseover", (event) => startMarquee(event.target.closest?.(".marquee")));
     root.addEventListener("mouseout", (event) => {
       const box = event.target.closest?.(".marquee");
       if (box && !box.contains(event.relatedTarget)) box.classList.remove("scrolling");
@@ -674,6 +674,7 @@
     const items = [];
     if (guard.paused) items.push({ text: t("pausedNotice").replace("{min}", String(Math.max(1, Math.ceil((guard.resumeInMs || 0) / 60000)))), action: "resume" });
     if (guard.threadLimit && guard.threadLimit < settings.threads) items.push({ text: t("throttledNotice").replace("{n}", String(guard.threadLimit)) });
+    if (guard.autoThreads && guard.autoThreads > settings.threads) items.push({ text: t("autoThreadsNotice").replace("{n}", String(guard.autoThreads)), info: true });
     if (guard.hlsFallback && location.hostname === "live.bilibili.com") items.push({ text: t("hlsFallbackNotice") });
     if (guard.prefetchHeld && settings.prefetch) items.push({ text: t(guard.prefetchHeld === "saveData" ? "prefetchHeldSaveData" : "prefetchHeldPaused"), info: true });
     const key = JSON.stringify(items) + lang;
@@ -737,6 +738,8 @@
       if (name.firstChild.textContent !== label) {
         name.firstChild.textContent = label;
         name.classList.remove("scrolling");
+        // The pointer may still be on it (the hosts changed order under it): scroll the new name.
+        if (name.matches(":hover")) startMarquee(name);
       }
       name.title = item.lastError ? `${item.host}\n${item.lastError}` : item.host;
       speed.textContent = item.cooling ? t("paused") : `${formatBytes(item.speedKBps * 1024)}/s`;

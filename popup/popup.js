@@ -73,6 +73,7 @@ async function refreshStats() {
     const notes = [];
     if (guard.paused) notes.push([I18n.t(lang, "pausedNotice").replace("{min}", String(Math.max(1, Math.ceil((guard.resumeInMs || 0) / 60000)))), false]);
     if (guard.threadLimit && guard.threadLimit < current.threads) notes.push([I18n.t(lang, "throttledNotice").replace("{n}", String(guard.threadLimit)), false]);
+    if (guard.autoThreads && guard.autoThreads > current.threads) notes.push([I18n.t(lang, "autoThreadsNotice").replace("{n}", String(guard.autoThreads)), true]);
     if (guard.hlsFallback && stats?.page === "live") notes.push([I18n.t(lang, "hlsFallbackNotice"), false]);
     if (guard.prefetchHeld && current.prefetch) notes.push([I18n.t(lang, guard.prefetchHeld === "saveData" ? "prefetchHeldSaveData" : "prefetchHeldPaused"), true]);
     $("notices").replaceChildren(...notes.map(([text, info]) => {

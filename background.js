@@ -1,7 +1,9 @@
 // Biliweaver service worker: the badge on the toolbar icon and the stats the popup shows.
 // Each frame of a bilibili tab reports its own stats; they are added up per tab.
+// Chrome runs this as a service worker, which loads the settings file here; Firefox runs
+// it as a background script, and its manifest lists the settings file before this one.
 "use strict";
-importScripts("shared/settings.js");
+if (typeof importScripts === "function") importScripts("shared/settings.js");
 const Settings = globalThis.BiliweaverSettings;
 
 const BADGE_COLOR = "#2f7d6d";
@@ -30,7 +32,7 @@ function aggregate(tabId) {
   const frames = tabs.get(tabId);
   if (!frames) return null;
   const now = Date.now();
-  const out = { activeThreads: 0, queued: 0, speedBps: 0, acceleratedRequests: 0, acceleratedBytes: 0, cacheHits: 0, fallbacks: 0, liveSegments: 0, hosts: [], recentErrors: [], page: "video", version: "", frames: 0 };
+  const out = { activeThreads: 0, queued: 0, speedBps: 0, acceleratedRequests: 0, acceleratedBytes: 0, cacheHits: 0, fallbacks: 0, liveSegments: 0, resumedPieces: 0, liveRaces: 0, hosts: [], recentErrors: [], page: "video", version: "", frames: 0 };
   const hostMap = new Map();
   for (const [frameId, item] of frames) {
     // A frame that has gone quiet for long is gone (navigated or closed).
@@ -39,14 +41,15 @@ function aggregate(tabId) {
     out.frames += 1;
     out.version = stats.version || out.version;
     if (stats.page === "live") out.page = "live";
-    for (const key of ["activeThreads", "queued", "speedBps", "acceleratedRequests", "acceleratedBytes", "cacheHits", "fallbacks", "liveSegments"]) out[key] += Number(stats[key]) || 0;
+    for (const key of ["activeThreads", "queued", "speedBps", "acceleratedRequests", "acceleratedBytes", "cacheHits", "fallbacks", "liveSegments", "resumedPieces", "liveRaces"]) out[key] += Number(stats[key]) || 0;
     for (const error of Array.isArray(stats.recentErrors) ? stats.recentErrors : []) out.recentErrors.push(error);
     const guard = stats.protection;
     if (guard && typeof guard === "object") {
-      const merged = out.protection || { paused: false, resumeInMs: 0, threadLimit: null, hlsFallback: false, prefetchHeld: null };
+      const merged = out.protection || { paused: false, resumeInMs: 0, threadLimit: null, autoThreads: null, hlsFallback: false, prefetchHeld: null };
       merged.paused = merged.paused || guard.paused === true;
       merged.resumeInMs = Math.max(merged.resumeInMs, Number(guard.resumeInMs) || 0);
       if (guard.threadLimit) merged.threadLimit = merged.threadLimit ? Math.min(merged.threadLimit, guard.threadLimit) : guard.threadLimit;
+      if (guard.autoThreads) merged.autoThreads = Math.max(merged.autoThreads || 0, guard.autoThreads);
       merged.hlsFallback = merged.hlsFallback || guard.hlsFallback === true;
       merged.prefetchHeld = merged.prefetchHeld || guard.prefetchHeld || null;
       out.protection = merged;

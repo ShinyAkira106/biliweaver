@@ -214,6 +214,13 @@
       }
       return best;
     },
+    // The speed of a usual host on this page (the median of the measured ones that are
+    // not cooling down), in bytes per millisecond; 0 before anything is measured.
+    typicalSpeed() {
+      const now = Date.now();
+      const known = [...hosts.values()].filter((entry) => entry.samples > 0 && entry.cooldownUntil <= now).map((entry) => entry.speed).sort((a, b) => a - b);
+      return known.length ? known[Math.floor(known.length / 2)] : 0;
+    },
     reset() {
       hosts.clear();
     },
@@ -246,7 +253,15 @@
   const RATE_LIMIT_WINDOW_MS = 30 * 1000;
   const RECOVER_EVERY_MS = 60 * 1000;
   const MIN_THREADS = 2;
+  // Adding threads on its own: each step is tried for one window and kept only when the
+  // speed rose; a step that did not help is undone and no new one is tried for a while.
+  const AUTO_WINDOW_MS = 15 * 1000;
+  const AUTO_GAIN = 1.1;
+  const AUTO_HOLD_MS = 3 * 60 * 1000;
+  const AUTO_QUIET_MS = 2 * 60 * 1000;
+  const AUTO_MAX_THREADS = 32;
 
+  const freshAuto = () => ({ target: 0, trial: null, holdUntil: 0, windowStart: 0, samples: 0, busy: 0, speedSum: 0 });
   const guard = {
     failures: [],
     pausedUntil: 0,
@@ -255,8 +270,12 @@
     threadLimit: Infinity,
     lastRateHit: 0,
     lastCut: 0,
-    hlsFallback: false
+    hlsFallback: false,
+    auto: freshAuto()
   };
+  const THREAD_STEPS = Settings.THREAD_CHOICES;
+  const stepAbove = (value, cap) => Math.min(cap, THREAD_STEPS.find((step) => step > value) || cap);
+  const stepBelow = (value) => [...THREAD_STEPS].reverse().find((step) => step < value) || THREAD_STEPS[0];
   bw.guard = {
     // Requests that Biliweaver had to hand back to the browser. Several in a short time
     // mean something is wrong with this page; stop trying for a while.
@@ -293,9 +312,11 @@
       // a cut, wait a little before cutting again.
       if (guard.rateHits.length >= RATE_LIMIT_HITS && now - guard.lastCut > 10 * 1000) {
         guard.lastCut = now;
-        const current = Math.min(guard.threadLimit, bw.settings.threads);
+        const current = Math.min(guard.threadLimit, wantedThreads());
         guard.threadLimit = Math.max(MIN_THREADS, Math.floor(current / 2));
         guard.rateHits = [];
+        // Threads added on their own go first, and none are added again for a while.
+        guard.auto = { ...freshAuto(), holdUntil: now + AUTO_HOLD_MS };
         bw.recordError("throttled", host, `HTTP ${status}; threads lowered to ${guard.threadLimit}`);
       }
     },
@@ -305,11 +326,57 @@
         guard.threadLimit = guard.threadLimit * 2 >= bw.settings.threads ? Infinity : guard.threadLimit * 2;
         guard.lastRateHit = now;
       }
-      return Math.max(1, Math.min(bw.settings.threads, guard.threadLimit));
+      return Math.max(1, Math.min(wantedThreads(), guard.threadLimit));
+    },
+    // Called once a second with the current speed and whether requests are waiting for a
+    // connection. With "Add threads automatically" on, a window in which requests kept
+    // waiting tries one thread step more (up to twice the setting, at most 32); the next
+    // window keeps it only if the speed rose by a tenth. Quiet windows give steps back.
+    autoTick({ now = Date.now(), speedBps = 0, busy = false } = {}) {
+      const auto = guard.auto;
+      const base = bw.settings.threads;
+      const blocked = !bw.settings.autoThreads || !bw.settings.enabled || guard.pausedUntil > now ||
+        guard.threadLimit !== Infinity || (guard.lastRateHit && now - guard.lastRateHit < AUTO_QUIET_MS);
+      if (blocked) {
+        guard.auto = { ...freshAuto(), holdUntil: auto.holdUntil };
+        return;
+      }
+      if (!auto.windowStart) auto.windowStart = now;
+      auto.samples += 1;
+      auto.speedSum += Math.max(0, Number(speedBps) || 0);
+      if (busy) auto.busy += 1;
+      if (now - auto.windowStart < AUTO_WINDOW_MS) return;
+      const speed = auto.speedSum / auto.samples;
+      const busyShare = auto.busy / auto.samples;
+      Object.assign(auto, { windowStart: now, samples: 0, busy: 0, speedSum: 0 });
+      const current = Math.max(base, auto.target);
+      const cap = Math.min(AUTO_MAX_THREADS, base * 2);
+      if (auto.trial) {
+        const trial = auto.trial;
+        auto.trial = null;
+        if (speed >= trial.speed * AUTO_GAIN) {
+          bw.log("auto threads kept", current);
+          return;
+        }
+        auto.target = trial.from > base ? trial.from : 0;
+        auto.holdUntil = now + AUTO_HOLD_MS;
+        bw.log("auto threads undone", trial.from);
+        return;
+      }
+      if (busyShare >= 0.6 && now >= auto.holdUntil && current < cap && speed > 0) {
+        auto.trial = { from: current, speed };
+        auto.target = stepAbove(current, cap);
+        bw.log("auto threads try", auto.target);
+        return;
+      }
+      if (busyShare < 0.2 && auto.target > base) {
+        const lower = stepBelow(auto.target);
+        auto.target = lower > base ? lower : 0;
+      }
     },
     markHlsFallback() { guard.hlsFallback = true; },
     reset() {
-      Object.assign(guard, { failures: [], pausedUntil: 0, pausedReason: "", rateHits: [], threadLimit: Infinity, lastRateHit: 0, lastCut: 0, hlsFallback: false });
+      Object.assign(guard, { failures: [], pausedUntil: 0, pausedReason: "", rateHits: [], threadLimit: Infinity, lastRateHit: 0, lastCut: 0, hlsFallback: false, auto: freshAuto() });
     },
     snapshot() {
       const now = Date.now();
@@ -318,11 +385,16 @@
         pausedReason: guard.pausedReason,
         resumeInMs: Math.max(0, guard.pausedUntil - now),
         threadLimit: guard.threadLimit === Infinity ? null : guard.threadLimit,
+        autoThreads: guard.threadLimit === Infinity && guard.auto.target > bw.settings.threads ? guard.auto.target : null,
         hlsFallback: guard.hlsFallback,
         prefetchHeld: bw.media.prefetchHeld()
       };
     }
   };
+  // The thread count asked for: the setting, or more while automatic steps hold.
+  function wantedThreads() {
+    return Math.max(bw.settings.threads, guard.auto.target || 0);
+  }
   root.document?.addEventListener("biliweaver:resume", () => bw.guard.resume());
 
   // ---------------------------------------------------------------------------------
@@ -372,14 +444,16 @@
   }
 
   // ---------------------------------------------------------------------------------
-  // Connection slots. Foreground requests (the player waits for them) always go ahead of
-  // prefetch requests.
+  // Connection slots. The first request after the video starts or seeks ("urgent") goes
+  // first, then other requests the player waits for ("high"), then prefetch ("low").
   // ---------------------------------------------------------------------------------
-  const waiting = { high: [], low: [] };
+  const RANK = Object.freeze({ low: 0, high: 1, urgent: 2 });
+  const waiting = { urgent: [], high: [], low: [] };
+  const queueOf = (priority) => waiting[priority] || waiting.high;
   let inUse = 0;
   function pump() {
-    while (inUse < bw.guard.threads() && (waiting.high.length || waiting.low.length)) {
-      const next = waiting.high.shift() || waiting.low.shift();
+    while (inUse < bw.guard.threads() && (waiting.urgent.length || waiting.high.length || waiting.low.length)) {
+      const next = waiting.urgent.shift() || waiting.high.shift() || waiting.low.shift();
       if (next.cancelled) continue;
       next.cancelled = true;
       inUse += 1;
@@ -396,7 +470,8 @@
     };
   }
   bw.slots = {
-    // `ref` is { priority: "high" | "low" }; boost(ref) later moves a waiting low request up.
+    // `ref` is { priority: "urgent" | "high" | "low" }; boost(ref, level) later moves a
+    // waiting request up to that level (never down).
     acquire(ref = { priority: "high" }, signal) {
       return new Promise((resolve, reject) => {
         if (signal?.aborted) return reject(util.abortError());
@@ -407,27 +482,29 @@
           ticket.cancelled = true;
           reject(util.abortError());
         }, { once: true });
-        (ref.priority === "low" ? waiting.low : waiting.high).push(ticket);
+        queueOf(ref.priority).push(ticket);
         pump();
       });
     },
-    boost(ref) {
-      ref.priority = "high";
+    boost(ref, level = "high") {
+      if ((RANK[ref.priority] ?? RANK.high) >= RANK[level]) return;
+      const from = queueOf(ref.priority);
+      ref.priority = level;
       const ticket = ref.ticket;
-      const at = ticket ? waiting.low.indexOf(ticket) : -1;
+      const at = ticket ? from.indexOf(ticket) : -1;
       if (at < 0) return;
-      waiting.low.splice(at, 1);
-      waiting.high.push(ticket);
+      from.splice(at, 1);
+      queueOf(level).push(ticket);
       pump();
     },
     // A slot right now, or null; used for hedged duplicates, which must never queue.
     tryAcquire() {
-      if (inUse >= bw.guard.threads() || waiting.high.length) return null;
+      if (inUse >= bw.guard.threads() || waiting.urgent.length || waiting.high.length) return null;
       inUse += 1;
       return release();
     },
     get inUse() { return inUse; },
-    get queued() { return waiting.high.length + waiting.low.length; }
+    get queued() { return waiting.urgent.length + waiting.high.length + waiting.low.length; }
   };
   bw.onSettings(() => pump());
 
@@ -435,7 +512,7 @@
   // Stats, sent to the relay once a second while something changes.
   // ---------------------------------------------------------------------------------
   const window3s = [];
-  const counters = { acceleratedRequests: 0, acceleratedBytes: 0, cacheHits: 0, fallbacks: 0, liveSegments: 0 };
+  const counters = { acceleratedRequests: 0, acceleratedBytes: 0, cacheHits: 0, fallbacks: 0, liveSegments: 0, resumedPieces: 0, liveRaces: 0 };
   bw.stats = {
     counters,
     addBytes(bytes) {
@@ -451,6 +528,7 @@
   let lastSent = "";
   let lastSentAt = 0;
   setInterval(() => {
+    bw.guard.autoTick({ speedBps: bw.stats.speedBps(), busy: bw.slots.queued > 0 && inUse >= bw.guard.threads() });
     const snapshot = {
       version: bw.version,
       enabled: bw.settings.enabled,
