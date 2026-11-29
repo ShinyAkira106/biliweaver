@@ -4,3 +4,4 @@ node_modules/
 *.crx
 .DS_Store
 Thumbs.db
+tests/*.png
