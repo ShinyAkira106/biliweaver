@@ -134,8 +134,33 @@
     }
     // The address the player asked for always stays available as the last resort.
     if (!seen.has(util.hostOf(url))) add(url, !out.length ? 0 : util.isPcdn(url) && settings.avoidPcdn ? 4 : 0.5);
+    // bilibili chose that host for this viewer; when a host is checked again, it goes first.
+    const own = util.hostOf(url);
+    for (const candidate of out) if (candidate.host === own) candidate.own = true;
     return out;
   }
+
+  // Developer timing: the player's own video requests while acceleration is off (or off
+  // for one jump of the seek comparison), so its host can be set against Biliweaver's.
+  intercept.watch(
+    (request) => request.method === "GET" && isMedia(request.url) && (bw.compareOff || (bw.isReady && !bw.settings.enabled)),
+    (sample) => {
+      const ms = Math.round(sample.ms);
+      const entry = {
+        host: util.hostOf(sample.url),
+        pcdn: util.isPcdn(sample.url),
+        status: sample.status,
+        firstByteMs: Math.round(sample.firstByteMs),
+        ms,
+        bytes: sample.bytes,
+        kBps: ms > 0 ? Math.round(sample.bytes / ms * 1000 / 1024) : null,
+        audio: isAudio(sample.url),
+        comparing: bw.compareOff
+      };
+      bw.timing.add("native", entry);
+      bw.compare?.noteNative?.(entry);
+    }
+  );
 
   intercept.addRoute((request) => {
     if (request.method !== "GET" || !isMedia(request.url)) return null;

@@ -118,11 +118,11 @@ The route self test on the settings Status page. Hosts and speeds in these scree
 
 ### 自动保护 / Automatic protection / 自動保護
 
-同一个页面短时间内连续出错时，Biliweaver 会暂停加速 5 分钟，让请求按原来的方式发出，面板里会显示原因，也可以点“立即恢复”。CDN 返回限流（429，或者之前正常的主机突然返回 403）时，会把线程数减半，之后每分钟恢复一档。直播间用 HLS 放不出来时，会记住这个直播间，一天内改用 FLV。
+同一个页面短时间内连续出错时，Biliweaver 会暂停加速 5 分钟，让请求按原来的方式发出，面板里会显示原因，也可以点“立即恢复”。CDN 返回限流（429，或者之前正常的主机突然返回 403）时，会把线程数减半，之后每分钟恢复一档。直播间用 HLS 放不出来时，会记住这个直播间，一天内改用 FLV。如果短时间内有 3 台不同的主机都没有回应，多半是网络本身卡住了，Biliweaver 会暂停加速一分钟，让播放器自己去下载，不再挨个主机重试。
 
-After repeated errors on a page, Biliweaver steps aside for 5 minutes so requests go out unchanged; the panel says why and offers "Resume now". When a CDN rate limits (429, or a 403 from a host that was fine before), it halves the threads and restores them a step a minute. If HLS fails to play in a live room, that room uses FLV for a day.
+After repeated errors on a page, Biliweaver steps aside for 5 minutes so requests go out unchanged; the panel says why and offers "Resume now". When a CDN rate limits (429, or a 403 from a host that was fine before), it halves the threads and restores them a step a minute. If HLS fails to play in a live room, that room uses FLV for a day. When 3 different hosts give no answer within a short time, the network itself is most likely stuck, so Biliweaver steps aside for a minute and lets the player download on its own instead of trying host after host.
 
-同じページでエラーが続くと、Biliweaver は 5 分間高速化を止め、リクエストを元の方法で送ります。理由はパネルに表示され、「今すぐ再開」もできます。CDN が制限をかけたとき（429、またはそれまで正常だったホストからの 403）はスレッド数を半分にし、1 分ごとに 1 段階ずつ戻します。ライブ配信で HLS が再生できない場合は、その配信を 1 日 FLV で再生します。
+同じページでエラーが続くと、Biliweaver は 5 分間高速化を止め、リクエストを元の方法で送ります。理由はパネルに表示され、「今すぐ再開」もできます。CDN が制限をかけたとき（429、またはそれまで正常だったホストからの 403）はスレッド数を半分にし、1 分ごとに 1 段階ずつ戻します。ライブ配信で HLS が再生できない場合は、その配信を 1 日 FLV で再生します。短時間に 3 つの異なるホストが応答しない場合は回線自体が止まっている可能性が高いため、Biliweaver は 1 分間高速化を控え、ホストを順に試す代わりにプレーヤー自身に取得させます。
 
 ### 省流量和省内存 / Saving data and memory / 通信量とメモリの節約
 
@@ -212,25 +212,25 @@ Experimental and off by default. When downloads keep waiting in line, one more s
 
 ### 记住线路速度 / Remember host speeds / ホストの速度を記憶
 
-默认打开，在设置页“CDN 线路”里可以关闭。Biliweaver 会把最近 6 小时里测到的各线路速度，以及哪些线路刚失败过，保存在 B 站网站自己的本地存储里。打开下一个视频时，不用再把每条线路都试一遍，直接先用快的线路，刚失败过的线路在冷却结束前也不会再用。新视频的第一次测速至少占一半权重，所以网络变了也能很快跟上。只保存主机名、速度和冷却结束的时间。
+默认打开，在设置页“CDN 线路”里可以关闭。Biliweaver 会把最近 6 小时里测到的各线路速度，以及哪些线路刚失败过，保存在 B 站网站自己的本地存储里。打开下一个视频时，不用再把每条线路都试一遍，直接先用快的线路，刚失败过的线路在冷却结束前也不会再用。新视频的第一次测速至少占一半权重，所以网络变了也能很快跟上。慢过一次的线路也不会被一直冷落：大约每 8 个提前下载的分片里，有一个会派给很久没测过的线路重新测速，优先测 B 站分配给播放器的那台。只保存主机名、速度和冷却结束的时间。
 
-On by default; it can be switched off under CDN routes in the settings. Biliweaver keeps the speeds measured for each host in the last 6 hours, and which hosts just failed, in bilibili's own local storage on this site. The next video then starts on the fast hosts instead of trying every host once, and a host that just failed stays unused until its cooldown ends. The first measurement on a new video counts for at least half, so a changed network is picked up quickly. Only host names, speeds and cooldown end times are kept.
+On by default; it can be switched off under CDN routes in the settings. Biliweaver keeps the speeds measured for each host in the last 6 hours, and which hosts just failed, in bilibili's own local storage on this site. The next video then starts on the fast hosts instead of trying every host once, and a host that just failed stays unused until its cooldown ends. The first measurement on a new video counts for at least half, so a changed network is picked up quickly. A host that was slow once is not left out for good either: about one prefetch piece in eight goes to a host not measured for a while, the host bilibili gave the player first. Only host names, speeds and cooldown end times are kept.
 
-既定ではオンで、設定画面の「CDN ルート」でオフにできます。Biliweaver は直近 6 時間に測ったホストごとの速度と、失敗したばかりのホストを、bilibili のサイト自身のローカルストレージに保存します。次の動画ではすべてのホストを 1 回ずつ試す代わりに最初から速いホストを使い、失敗したばかりのホストはクールダウンが終わるまで使いません。新しい動画での最初の測定は少なくとも半分の重みを持つので、回線が変わってもすぐに追従します。保存するのはホスト名、速度、クールダウンの終了時刻だけです。
+既定ではオンで、設定画面の「CDN ルート」でオフにできます。Biliweaver は直近 6 時間に測ったホストごとの速度と、失敗したばかりのホストを、bilibili のサイト自身のローカルストレージに保存します。次の動画ではすべてのホストを 1 回ずつ試す代わりに最初から速いホストを使い、失敗したばかりのホストはクールダウンが終わるまで使いません。新しい動画での最初の測定は少なくとも半分の重みを持つので、回線が変わってもすぐに追従します。一度遅かったホストも放置しません。先読みの分割のおよそ 8 つに 1 つを、しばらく測っていないホストに回して測り直し、bilibili がプレーヤーに割り当てたホストを優先します。保存するのはホスト名、速度、クールダウンの終了時刻だけです。
 
 ### 开发者工具 / Developer tools / 開発者ツール
 
 默认关闭，在设置页“开发者”里打开。打开后，Biliweaver 会记录真实播放时的耗时：从打开页面到出第一帧、拖动后多久出画面、卡顿的次数和总时长、播放器等第一批数据要多久、每个分片花的时间（包括备份副本和断点续传），以及直播分片的时间。加速关闭时也会记录画面相关的耗时，所以同一个页面开、关各测一次就能对比。播放器面板里会多出“耗时”一页，显示中位数、p90 和次数，可以一键复制完整报告；导出的诊断信息里也会带上这些数据。只记录主机名，不记录视频地址和标题。提交 [Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) 时附上报告，能帮助判断加速在你的网络上效果如何。
 
-“耗时”页里还有“对比拖动”按钮。点一下，Biliweaver 会在当前视频里跳 8 次，按开、关、关、开的顺序一半开着加速、一半关着，每次都跳到前面还没下载的地方，然后显示两边拖动时间的中位数，以及快了多少倍。关闭加速只在这个页面里临时生效，不会改动你的设置，测完后视频会回到原来的位置。视频至少要五六分钟长。
+“耗时”页里还有“对比拖动”按钮。点一下，Biliweaver 会在当前视频里跳 8 次，按开、关、关、开的顺序一半开着加速、一半关着，每次都跳到前面还没下载的地方，然后显示两边拖动时间和首字节时间的中位数、快了或慢了多少倍，以及关闭加速时播放器自己用的是哪条线路、速度多快。加速关闭时，“耗时”报告也会记下播放器自己的请求用了哪些线路。关闭加速只在这个页面里临时生效，不会改动你的设置，测完后视频会回到原来的位置。视频至少要五六分钟长。
 
 Off by default; switch it on under Developer in the settings. Biliweaver then records how long real playback takes: from opening the page to the first frame, from a seek to the picture, how many stalls and for how long in total, how long the player waits for its first bytes, how long each piece takes (backup copies and resumed pieces included), and how long live segments take. Picture timings are recorded with acceleration off too, so the same page can be measured both ways. The player panel gains a Timing page with the median, p90 and count, and a button that copies the full report; exported diagnostics include the numbers as well. Only host names are kept, never video addresses or titles. Attaching the report to an [issue](https://github.com/ShinyAkira106/biliweaver/issues/new) helps show how well acceleration works on your network.
 
-The Timing page also has a Compare seeks button. One click makes Biliweaver jump 8 times through the current video, half with acceleration and half without, in the order on, off, off, on, each time to a place nothing has loaded yet, and then shows the median seek time for each side and how many times faster acceleration was. Acceleration is turned off only inside that page for the test, your settings are never changed, and the video goes back to where it was afterwards. The video needs to be at least five or six minutes long.
+The Timing page also has a Compare seeks button. One click makes Biliweaver jump 8 times through the current video, half with acceleration and half without, in the order on, off, off, on, each time to a place nothing has loaded yet, and then shows the median seek time and first byte time for each side, how many times faster or slower acceleration was, and which host the player itself used without acceleration and how fast it was. With acceleration off, the Timing report also records which hosts the player's own requests used. Acceleration is turned off only inside that page for the test, your settings are never changed, and the video goes back to where it was afterwards. The video needs to be at least five or six minutes long.
 
 既定ではオフで、設定画面の「開発者」でオンにできます。オンにすると、Biliweaver は実際の再生にかかった時間を記録します：ページを開いてから最初の映像まで、シーク後に映像が出るまで、停止の回数と合計時間、プレーヤーが最初のデータを待つ時間、各分割の時間（予備の取得や途中からの再開を含む）、ライブセグメントの時間です。映像に関する時間は高速化がオフのときも記録するので、同じページでオンとオフを比べられます。プレーヤーパネルに「所要時間」ページが加わり、中央値、p90、回数を表示し、完全なレポートをワンクリックでコピーできます。エクスポートする診断情報にも含まれます。記録するのはホスト名だけで、動画アドレスやタイトルは記録しません。[Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) にレポートを添えていただくと、お使いの回線での効果を判断する助けになります。
 
-「所要時間」ページには「シークを比較」ボタンもあります。押すと、Biliweaver は現在の動画で 8 回ジャンプします。オン、オフ、オフ、オンの順に半分は高速化あり、半分はなしで、毎回まだ何も読み込まれていない場所へ移動し、それぞれのシーク時間の中央値と何倍速くなったかを表示します。高速化のオフはそのページの中だけの一時的なもので、設定は変更せず、終わると動画は元の位置に戻ります。動画は 5、6 分以上の長さが必要です。
+「所要時間」ページには「シークを比較」ボタンもあります。押すと、Biliweaver は現在の動画で 8 回ジャンプします。オン、オフ、オフ、オンの順に半分は高速化あり、半分はなしで、毎回まだ何も読み込まれていない場所へ移動し、それぞれのシーク時間と最初のバイトまでの時間の中央値、何倍速く（または遅く）なったか、高速化なしのときプレーヤー自身が使ったホストとその速度を表示します。高速化がオフのときは、プレーヤー自身のリクエストが使ったホストも「所要時間」レポートに記録します。高速化のオフはそのページの中だけの一時的なもので、設定は変更せず、終わると動画は元の位置に戻ります。動画は 5、6 分以上の長さが必要です。
 
 ## 工作原理 / How it works
 

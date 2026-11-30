@@ -71,7 +71,8 @@ async function refreshStats() {
     $("bytes").textContent = stats ? formatBytes(stats.acceleratedBytes) : "0";
     const guard = stats?.protection || {};
     const notes = [];
-    if (guard.paused) notes.push([I18n.t(lang, "pausedNotice").replace("{min}", String(Math.max(1, Math.ceil((guard.resumeInMs || 0) / 60000)))), false]);
+    if (guard.paused && guard.pausedReason === "network") notes.push([I18n.t(lang, "networkPausedNotice"), false]);
+    else if (guard.paused) notes.push([I18n.t(lang, "pausedNotice").replace("{min}", String(Math.max(1, Math.ceil((guard.resumeInMs || 0) / 60000)))), false]);
     if (guard.threadLimit && guard.threadLimit < current.threads) notes.push([I18n.t(lang, "throttledNotice").replace("{n}", String(guard.threadLimit)), false]);
     if (guard.autoThreads && guard.autoThreads > current.threads) notes.push([I18n.t(lang, "autoThreadsNotice").replace("{n}", String(guard.autoThreads)), true]);
     if (guard.hlsFallback && stats?.page === "live") notes.push([I18n.t(lang, "hlsFallbackNotice"), false]);

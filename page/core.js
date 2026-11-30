@@ -154,13 +154,16 @@
     errorLog.push({ at: Date.now(), kind: String(kind), host: String(host || ""), message: String(message || "").slice(0, 160) });
     if (errorLog.length > 30) errorLog.shift();
   };
-  bw.recentErrors = () => errorLog.slice(-10);
+  bw.recentErrors = (count = 10) => errorLog.slice(-count);
 
   // ---------------------------------------------------------------------------------
   // Host pool: what Biliweaver has learned about each CDN host on this page.
   // ---------------------------------------------------------------------------------
   const hosts = new Map();
   const isKnown = (entry) => entry.samples > 0 || entry.remembered;
+  // One prefetch pick in `every` may go to a host measured longer ago than `staleMs`.
+  const EXPLORE = { every: 8, staleMs: 60 * 1000 };
+  let exploreCount = 0;
   // What was measured on earlier pages of this site (the last 6 hours), so a new video
   // starts on the hosts that were fast and leaves alone the ones still cooling down.
   // Only host names, speeds and cooldown ends are stored, in this site's localStorage.
@@ -179,7 +182,7 @@
     get(host) {
       let entry = hosts.get(host);
       if (!entry) {
-        entry = { host, speed: 0, samples: 0, remembered: false, inflight: 0, failures: 0, cooldownUntil: 0, bytes: 0, requests: 0, errors: 0, lastError: "" };
+        entry = { host, speed: 0, samples: 0, remembered: false, measuredAt: 0, goodSpeed: 0, hardUntil: 0, inflight: 0, failures: 0, cooldownUntil: 0, bytes: 0, requests: 0, errors: 0, lastError: "" };
         hosts.set(host, entry);
       }
       return entry;
@@ -197,8 +200,12 @@
       if (entry.samples) entry.speed = entry.speed * (1 - weight) + sample * weight;
       else if (entry.remembered) entry.speed = entry.speed * (1 - Math.max(weight, 0.5)) + sample * Math.max(weight, 0.5);
       else entry.speed = sample;
+      // The speed of the downloads that worked, without the halving a failure brings: what
+      // the host memory keeps, so one bad moment is not carried into the next page.
+      entry.goodSpeed = entry.samples || entry.remembered ? (entry.goodSpeed || entry.speed) * (1 - weight) + sample * weight : sample;
       entry.remembered = false;
       entry.samples += 1;
+      entry.measuredAt = Date.now();
       entry.failures = 0;
       entry.bytes += bytes;
       entry.requests += 1;
@@ -211,11 +218,27 @@
       bw.recordError("host", host, entry.lastError);
       const wait = hard ? 10 * 60 * 1000 : Math.min(5 * 60 * 1000, 3000 * 2 ** Math.min(entry.failures - 1, 7));
       entry.cooldownUntil = Date.now() + wait;
+      if (hard) entry.hardUntil = entry.cooldownUntil;
       entry.speed *= 0.5;
+      // No answer at all, or no connection, from several hosts at once is the network,
+      // not the hosts.
+      if (!hard && /^no answer|failed to fetch|network/i.test(entry.lastError)) bw.guard.silence(host);
     },
-    // The host expected to finish a request soonest, from the given ones.
-    pick(candidates, exclude = new Set()) {
+    // The host expected to finish a request soonest, from the given ones. A prefetch piece
+    // (`explore`) now and then goes instead to a host whose speed is old news (only
+    // remembered, or not measured for a minute), the player's own host first, so a host
+    // that was slow once is not left out for good. What the player waits for never does.
+    pick(candidates, exclude = new Set(), { explore = false } = {}) {
       const now = Date.now();
+      if (explore && (exploreCount = (exploreCount + 1) % EXPLORE.every) === 0) {
+        const stale = candidates.filter((candidate) => {
+          if (exclude.has(candidate.host)) return false;
+          const entry = bw.hosts.get(candidate.host);
+          return entry.cooldownUntil <= now && entry.inflight === 0 && (!entry.samples || now - entry.measuredAt > EXPLORE.staleMs);
+        });
+        stale.sort((a, b) => Number(Boolean(b.own)) - Number(Boolean(a.own)) || bw.hosts.get(a.host).measuredAt - bw.hosts.get(b.host).measuredAt);
+        if (stale.length) return { ...stale[0], explored: true };
+      }
       const known = [...hosts.values()].filter(isKnown).map((entry) => entry.speed).sort((a, b) => a - b);
       const median = known.length ? known[Math.floor(known.length / 2)] : 1;
       let best = null;
@@ -243,7 +266,9 @@
     },
     reset() {
       hosts.clear();
+      exploreCount = 0;
     },
+    explore: EXPLORE,
     // Load what earlier pages measured (when the switch is on). Hosts measured on this
     // page already keep their own numbers.
     recall(now = Date.now()) {
@@ -254,8 +279,12 @@
         const entry = bw.hosts.get(host);
         if (entry.samples > 0) continue;
         entry.speed = Number(saved.speed);
+        entry.goodSpeed = entry.speed;
         entry.remembered = entry.speed > 0;
-        if (Number(saved.coolUntil) > now) entry.cooldownUntil = Math.max(entry.cooldownUntil, Number(saved.coolUntil));
+        if (Number(saved.coolUntil) > now) {
+          entry.cooldownUntil = Math.max(entry.cooldownUntil, Number(saved.coolUntil));
+          entry.hardUntil = entry.cooldownUntil;
+        }
         count += 1;
       }
       return count;
@@ -264,13 +293,16 @@
     remember(now = Date.now()) {
       if (!bw.settings.rememberHosts) return;
       const memory = readMemory();
+      // Only what is sure to hold for the next page: speeds of downloads that worked, and
+      // cooldowns from hard errors (403, a wrong range). Timeouts may be a passing hiccup.
       for (const entry of hosts.values()) {
-        if (!entry.samples && entry.cooldownUntil <= now) continue;
+        const hard = entry.hardUntil > now;
+        if (!entry.samples && !hard) continue;
         const before = memory[entry.host];
         memory[entry.host] = {
           at: now,
-          speed: Math.round((entry.samples ? entry.speed : Number(before?.speed) || 0) * 1000) / 1000,
-          coolUntil: entry.cooldownUntil > now ? entry.cooldownUntil : 0
+          speed: Math.round((entry.samples ? entry.goodSpeed : Number(before?.speed) || 0) * 1000) / 1000,
+          coolUntil: hard ? entry.hardUntil : 0
         };
       }
       const kept = Object.entries(memory)
@@ -316,9 +348,16 @@
   const AUTO_QUIET_MS = 2 * 60 * 1000;
   const AUTO_MAX_THREADS = 32;
 
+  // Network trouble: this many different hosts giving no answer within the window means
+  // the connection itself is stuck. The engine steps aside for a minute, so the player's
+  // own requests go out the ordinary way instead of waiting on host after host.
+  const SILENT_HOSTS = 3;
+  const SILENT_WINDOW_MS = 15 * 1000;
+  const NETWORK_PAUSE_MS = 60 * 1000;
   const freshAuto = () => ({ target: 0, trial: null, holdUntil: 0, windowStart: 0, samples: 0, busy: 0, speedSum: 0 });
   const guard = {
     failures: [],
+    silent: [],
     pausedUntil: 0,
     pausedReason: "",
     rateHits: [],
@@ -348,6 +387,18 @@
     },
     success() {
       guard.failures = [];
+    },
+    silence(host) {
+      const now = Date.now();
+      guard.silent = guard.silent.filter((item) => now - item.at < SILENT_WINDOW_MS && item.host !== host);
+      guard.silent.push({ host, at: now });
+      if (guard.silent.length >= SILENT_HOSTS && guard.pausedUntil <= now) {
+        guard.pausedUntil = now + NETWORK_PAUSE_MS;
+        guard.pausedReason = "network";
+        guard.silent = [];
+        bw.recordError("paused", "", `${SILENT_HOSTS} hosts gave no answer; stepping aside for ${NETWORK_PAUSE_MS / 1000} s`);
+        bw.timing?.note("paused", { reason: "network" });
+      }
     },
     paused() {
       return guard.pausedUntil > Date.now();
@@ -436,7 +487,7 @@
     },
     markHlsFallback() { guard.hlsFallback = true; },
     reset() {
-      Object.assign(guard, { failures: [], pausedUntil: 0, pausedReason: "", rateHits: [], threadLimit: Infinity, lastRateHit: 0, lastCut: 0, hlsFallback: false, auto: freshAuto() });
+      Object.assign(guard, { failures: [], silent: [], pausedUntil: 0, pausedReason: "", rateHits: [], threadLimit: Infinity, lastRateHit: 0, lastCut: 0, hlsFallback: false, auto: freshAuto() });
     },
     snapshot() {
       const now = Date.now();
@@ -627,9 +678,26 @@
     return { count: sorted.length, p50: whole(at(0.5)), p90: whole(at(0.9)), max: whole(sorted[sorted.length - 1]) };
   }
   const accelerating = () => bw.settings.enabled && !bw.compareOff && !bw.guard.paused();
+  // The player's own requests per host: how many, the usual first byte, and the usual
+  // speed of the ones large enough (64 KB) to say more than the latency.
+  function hostSummary(samples) {
+    const byHost = new Map();
+    for (const item of samples) {
+      if (!byHost.has(item.host)) byHost.set(item.host, []);
+      byHost.get(item.host).push(item);
+    }
+    return [...byHost.entries()].map(([host, items]) => ({
+      host,
+      pcdn: items.some((item) => item.pcdn),
+      requests: items.length,
+      firstByteMs: spread(items.map((item) => item.firstByteMs)).p50 ?? null,
+      kBps: spread(items.filter((item) => item.bytes >= 65536).map((item) => item.kBps)).p50 ?? null
+    })).sort((a, b) => b.requests - a.requests).slice(0, 8);
+  }
 
   bw.timing = {
     on: timingOn,
+    hostSummary,
     add(kind, sample) {
       if (!timingOn()) return;
       let ring = rings.get(kind);
@@ -707,7 +775,8 @@
           hedged: pieces.filter((item) => item.hedged).length,
           backupWins: pieces.filter((item) => item.backupWon).length,
           resumed: pieces.filter((item) => item.resumedBytes > 0).length,
-          retried: pieces.filter((item) => item.attempts > 1).length
+          retried: pieces.filter((item) => item.attempts > 1).length,
+          explored: pieces.filter((item) => item.explored).length
         },
         queue: {
           urgent: spread(ms(pieces.filter((item) => item.priority === "urgent"), "waitMs")),
@@ -716,6 +785,7 @@
         },
         live: { ...spread(ms(live)), raced: live.filter((item) => item.raced).length, backupWins: live.filter((item) => item.backupWon).length },
         liveWait: spread(ms(ringOf("liveServe"), "waitMs")),
+        native: { firstByte: spread(ms(ringOf("native"), "firstByteMs")), hosts: hostSummary(ringOf("native")) },
         events: timingEvents.length
       };
     },
@@ -733,7 +803,9 @@
         settings: { enabled: s.enabled, threads: s.threads, autoThreads: s.autoThreads, chunkKB: s.chunkKB, prefetch: s.prefetch, bufferSeconds: s.bufferSeconds, secondaryBuffer: s.secondaryBuffer, cdn: s.cdn, avoidPcdn: s.avoidPcdn, audio: s.audio, liveRace: s.liveRace, preferHls: s.preferHls, rememberHosts: s.rememberHosts },
         summary: bw.timing.summary(),
         protection: bw.guard.snapshot(),
-        hosts: bw.hosts.snapshot().map(({ host, speedKBps, requests, errors, cooling }) => ({ host, speedKBps, requests, errors, cooling })),
+        hosts: bw.hosts.snapshot().map(({ host, speedKBps, requests, errors, cooling, lastError }) => ({ host, speedKBps, requests, errors, cooling, lastError })),
+        // What went wrong lately: host names and short reasons only, never addresses.
+        errors: bw.recentErrors(30).map((item) => ({ ...item, at: new Date(item.at).toISOString() })),
         counters: { ...counters },
         recent,
         events: timingEvents.map((item) => ({ ...item, at: new Date(item.at).toISOString() })),

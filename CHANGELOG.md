@@ -4,6 +4,48 @@
 
 Full notes for every version (Chinese, English and Japanese) are on the [Releases](https://github.com/ShinyAkira106/biliweaver/releases) page; this file is the short summary.
 
+## 1.9.5 (2026-11-30)
+
+**提前下载的字节范围修正**：提前下载的终点由播放位置和码率算出，这两个数都带小数，导致部分请求的 Range 变成了“bytes=204690048.75-...”这样的非整数。严格的服务器（比如部分 cosov 节点）会直接拒绝，浏览器报成 CORS 错误；另一些服务器会自己取整，返回的范围对不上，报“bad Content-Range”；而且这种请求每次都要先发预检请求。现在所有范围都是整数字节。这个问题从“预缓冲时长”加入时就存在。
+
+**Prefetch byte ranges fixed**: the end of the prefetch window comes from the playback position and the bit rate, both fractional, so some requests asked for ranges like "bytes=204690048.75-...". Strict servers (such as some cosov nodes) refused them, which the browser reported as a CORS error; others rounded on their own and sent a range that did not match ("bad Content-Range"); and every such request needed a preflight first. All ranges are whole bytes now. The problem had been there since "Buffer ahead" was added.
+
+## 1.9.4 (2026-11-30)
+
+**网络卡住时让开**：短时间内有 3 台不同的主机都没有回应时，判断是网络本身出了问题，加速暂停一分钟，请求交还给播放器自己下载，不再一台接一台地重试。播放器正在等的请求，等主机回应的时间从 8 秒缩短到 3 秒；如果第一段数据拿不到，会立即改用播放器自己的请求。
+
+**Stepping aside when the network is stuck**: when 3 different hosts give no answer within a short time, the network itself is taken to be the problem; acceleration steps aside for a minute and requests go back to the player instead of trying host after host. Requests the player is waiting for now wait 3 seconds for a host to answer instead of 8, and if their first piece cannot be had, the player's own request goes out at once.
+
+**线路记忆不再记住一时的故障**：线路记忆只保存成功下载时测到的速度，以及 403、数据范围不对这类确定的错误，不再保存超时和被失败减半的速度。一次短暂的网络卡顿不会再影响之后打开的页面。
+
+**Host memory no longer keeps a passing failure**: it now stores only speeds measured on downloads that worked, and definite errors such as a 403 or a wrong range, not timeouts or speeds halved by failures. A brief network stall no longer carries over to pages opened later.
+
+## 1.9.3 (2026-11-30)
+
+**旧标签页提示**：扩展更新或重新加载以后，已经打开的页面还在运行旧版本的引擎。面板顶部现在会提示“Biliweaver 已更新，这个页面还在运行旧版本”，并提供刷新按钮。
+
+**Old tab notice**: after the extension is updated or reloaded, pages that were already open keep running the old engine. The top of the panel now says "Biliweaver was updated; this page still runs the old version" and offers a Reload button.
+
+**报告里写明出错原因**：开发者工具的耗时报告里，每台主机都带上最后一次出错的原因，另外附上最近 30 条错误（只有主机名和简短原因）。超时也分成了“8 秒内没有回应”和“下载太慢”两种。
+
+**Error reasons in the report**: the developer timing report now gives each host's most recent error reason and the last 30 errors (host names and short reasons only). Timeouts are now told apart as "no answer in 8 s" and "too slow".
+
+## 1.9.2 (2026-11-30)
+
+**慢过一次的线路会被重新测速**：以前一台主机一旦被记成很慢（失败过几次，或者“记住线路速度”里存着旧的低分），引擎就再也不会选它，也就没机会发现它已经变快了。现在大约每 8 个提前下载的分片里，会有一个派给超过一分钟没测过、或者分数只来自记忆的主机，优先测 B 站分配给播放器的那台。播放器正在等的请求不参与。开发者工具的报告里会标出这些分片。
+
+**Hosts that were slow once are measured again**: before, once a host was scored as slow (after a few failures, or from an old low score kept by "Remember host speeds"), the engine never picked it again and could not notice that it had become fast. Now about one prefetch piece in eight goes to a host not measured for a minute or known only from memory, the host bilibili gave the player first. Requests the player is waiting for never do this. The developer report marks these pieces.
+
+## 1.9.1 (2026-11-29)
+
+**播放器自己的线路**：加速关闭时（包括对比拖动里关闭加速的跳转），开发者工具会记录播放器自己的视频请求用了哪台主机、是不是 PCDN、首字节多快、速度多少，只记主机名，不改变这些请求。
+
+**The player's own hosts**: with acceleration off (including the off jumps of Compare seeks), the developer tools record which host the player's own video requests used, whether it is PCDN, how fast the first byte came and the speed. Only host names are kept, and the requests are never changed.
+
+**对比拖动更详细**：结果里新增开和关两边的首字节时间，每次跳转的首字节，以及关闭加速时播放器用的线路和速度。加速较慢时显示“慢了”，不再显示小于 1 的“快了”。
+
+**More detail in Compare seeks**: the result adds the first byte time on both sides, each jump's first byte, and the host and speed the player used without acceleration. When acceleration is slower it says "Slower by" instead of a "Faster by" below 1.
+
 ## 1.9.0 (2026-11-29)
 
 **更温和的提前下载**：刚打开视频或拖动之后，提前下载先只补大约 10 秒，几秒后再补满预缓冲时长；提前下载也不再占满所有连接，总会留一个给播放器正在等的请求。拖动以后，播放器的下一批请求不会再排在一大批分片后面。

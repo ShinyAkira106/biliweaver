@@ -498,6 +498,29 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     await page.mouse.click(200, 200);
   });
 
+  await check("a tab still running an older engine says so and offers a reload", async () => {
+    await page.click("#right .biliweaver-ctrl");
+    const panel = page.locator("#right .biliweaver-ctrl .panel");
+    await panel.waitFor({ state: "visible", timeout: 2000 });
+    const stale = panel.locator(".notices .notice", { hasText: "was updated" });
+    try {
+      assert.equal(await stale.count(), 0, "no notice while the versions match");
+      // The engine's own stats, as an older engine would send them.
+      await page.evaluate(() => new Promise((resolve) => {
+        document.addEventListener("biliweaver:stats", function once(event) {
+          document.removeEventListener("biliweaver:stats", once);
+          const older = { ...JSON.parse(event.detail), version: "0.0.1" };
+          setTimeout(() => { document.dispatchEvent(new CustomEvent("biliweaver:stats", { detail: JSON.stringify(older) })); resolve(); }, 0);
+        });
+        window.__biliweaver.stats.counters.cacheHits += 1;
+      }));
+      await stale.waitFor({ timeout: 6000 });
+      assert.equal(await stale.locator("button").innerText(), "Reload");
+    } finally {
+      await page.mouse.click(200, 200);
+    }
+  });
+
   await check("developer tools add a Timing page, and its report keeps addresses out", async () => {
     const options = await context.newPage();
     await worker.evaluate(() => chrome.storage.sync.set({ language: "en" }));

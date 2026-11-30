@@ -701,14 +701,18 @@
     const list = panelRoot.querySelector("[data-tm=list]");
     if (!list || panelRoot.querySelector(".timing-view").hidden) return;
     const rows = [];
-    const add = (key, value, sub = false) => { if (value) rows.push([key, value, sub]); };
+    const add = (key, value, sub = false, raw = false) => { if (value) rows.push([key, value, sub, raw]); };
     const live = location.hostname === "live.bilibili.com";
     renderCompare(live);
     const compared = compareState.result;
     if (!live && compared?.ok) {
       add("compareOn", `${formatMs(compared.on.p50)} · ${compared.on.count}`);
       add("compareOff", `${formatMs(compared.off.p50)} · ${compared.off.count}`);
-      if (compared.faster) add("compareFaster", `${compared.faster}×`, true);
+      if (compared.faster >= 1) add("compareFaster", `${compared.faster}×`, true);
+      else if (compared.faster > 0) add("compareSlower", `${Math.round(10 / compared.faster) / 10}×`, true);
+      if (compared.firstByte?.on != null && compared.firstByte?.off != null) add("compareFirstByte", `${formatMs(compared.firstByte.on)} / ${formatMs(compared.firstByte.off)}`, true);
+      const own = compared.nativeHosts?.[0];
+      if (own) add(own.host, [own.kBps != null ? `${formatBytes(own.kBps * 1024)}/s` : "", own.firstByteMs != null ? formatMs(own.firstByteMs) : ""].filter(Boolean).join(" · ") || "·", true, true);
     }
     if (timing) {
       if (timing.startupMs != null) add(timing.startupAccelerated === false ? "timingStartupOff" : "timingStartup", formatMs(timing.startupMs));
@@ -739,13 +743,13 @@
       list.replaceChildren(empty);
       return;
     }
-    list.replaceChildren(...rows.map(([label, value, sub]) => {
+    list.replaceChildren(...rows.map(([label, value, sub, raw]) => {
       const row = document.createElement("div");
       row.className = sub ? "tm-row sub" : "tm-row";
       const name = document.createElement("span");
       name.className = "marquee";
       const text = document.createElement("span");
-      text.textContent = t(label);
+      text.textContent = raw ? label : t(label);
       name.append(text);
       const num = document.createElement("span");
       num.className = "num";
@@ -838,7 +842,13 @@
     if (!box) return;
     const guard = stats?.protection || {};
     const items = [];
-    if (guard.paused) items.push({ text: t("pausedNotice").replace("{min}", String(Math.max(1, Math.ceil((guard.resumeInMs || 0) / 60000)))), action: "resume" });
+    // The extension was reloaded or updated under this tab: the page keeps running the
+    // engine it loaded with until it is reloaded.
+    let installed = "";
+    try { installed = chrome.runtime?.id ? chrome.runtime.getManifest().version : ""; } catch (_error) {}
+    if (!installed || (stats?.version && stats.version !== installed)) items.push({ text: t("staleTabNotice"), action: "reload" });
+    if (guard.paused && guard.pausedReason === "network") items.push({ text: t("networkPausedNotice"), action: "resume" });
+    else if (guard.paused) items.push({ text: t("pausedNotice").replace("{min}", String(Math.max(1, Math.ceil((guard.resumeInMs || 0) / 60000)))), action: "resume" });
     if (guard.threadLimit && guard.threadLimit < settings.threads) items.push({ text: t("throttledNotice").replace("{n}", String(guard.threadLimit)) });
     if (guard.autoThreads && guard.autoThreads > settings.threads) items.push({ text: t("autoThreadsNotice").replace("{n}", String(guard.autoThreads)), info: true });
     if (guard.hlsFallback && location.hostname === "live.bilibili.com") items.push({ text: t("hlsFallbackNotice") });
@@ -857,6 +867,12 @@
       text.title = item.text;
       text.append(inner);
       row.append(text);
+      if (item.action === "reload") {
+        const button = document.createElement("button");
+        button.textContent = t("reloadPage");
+        button.addEventListener("click", () => location.reload());
+        row.append(button);
+      }
       if (item.action === "resume") {
         const button = document.createElement("button");
         button.textContent = t("resumeNow");

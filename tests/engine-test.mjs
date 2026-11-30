@@ -36,8 +36,14 @@ async function fakeFetch(input, init = {}) {
   requests.push({ host: url.hostname, range });
   if (init.signal?.aborted) throw new DOMException("aborted", "AbortError");
   if (!behaviour) throw new TypeError("Failed to fetch");
-  await sleep(behaviour.latency ?? 5);
+  // The wait for an answer ends early when the request is called off, as in a browser.
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, behaviour.latency ?? 5);
+    init.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new DOMException("aborted", "AbortError")); }, { once: true });
+  });
   if (behaviour.status) return new Response("no", { status: behaviour.status });
+  // A strict server, like some of bilibili's: a Range that is not whole bytes is refused.
+  if (behaviour.strict && range && !/^bytes=\d+-\d*$/.test(range)) return new Response("bad range", { status: 400 });
   const size = behaviour.size ?? FILE_SIZE;
   let start = 0;
   let end = size - 1;
@@ -694,8 +700,13 @@ test("the seek comparison times jumps with and without acceleration, and puts th
     get currentTime() { return time; },
     set currentTime(value) {
       time = value;
-      if (modes.length < 8) modes.push(bw.compareOff ? "off" : "on");
-      setTimeout(() => (listeners.get("seeked") || []).forEach((fn) => fn()), bw.compareOff ? 160 : 40);
+      const jump = modes.length < 8;
+      if (jump) modes.push(bw.compareOff ? "off" : "on");
+      const off = bw.compareOff;
+      // Like the real player, a jump asks for the bytes at the new place.
+      const at = Math.floor(value / 1800 * (FILE_SIZE - 65536) / 16384) * 16384;
+      const asked = jump ? pageFetch(mediaUrl, { headers: { Range: `bytes=${at}-${at + 65535}` } }).then((response) => response.arrayBuffer()) : Promise.resolve();
+      asked.finally(() => setTimeout(() => (listeners.get("seeked") || []).forEach((fn) => fn()), off ? 160 : 40));
     },
     addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]); },
     removeEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).filter((item) => item !== fn)); }
@@ -713,6 +724,11 @@ test("the seek comparison times jumps with and without acceleration, and puts th
     assert.ok(result.off.p50 >= 150 && result.off.p50 < 260, `off ${result.off.p50}`);
     assert.ok(result.faster >= 1.8, `faster ${result.faster}`);
     assert.equal(progress.at(-1), "8/8");
+    assert.ok(result.firstByte.on !== null && result.firstByte.off !== null, JSON.stringify(result.firstByte));
+    const host = new URL(mediaUrl).hostname;
+    assert.equal(result.nativeHosts[0].host, host, "the player's own host is named");
+    assert.equal(result.nativeHosts[0].requests, 4);
+    assert.ok(result.seeks.filter((seek) => seek.mode === "off").every((seek) => seek.host === host));
     const places = result.seeks.map((seek) => seek.position);
     for (let i = 1; i < places.length; i += 1) assert.ok(places[i] - places[i - 1] >= 90, "far enough apart that nothing is loaded there");
     assert.equal(time, 33, "the video goes back to where it was");
@@ -720,6 +736,17 @@ test("the seek comparison times jumps with and without acceleration, and puts th
     assert.equal(bw.settings.enabled, true, "the stored settings were never touched");
     setSettings({ devTools: true });
     assert.equal(timingReport().compare.on.count, 4, "the timing report carries the result");
+
+    // With acceleration off, the player's own requests are timed per host.
+    bw.timing.reset();
+    setSettings({ devTools: true, enabled: false });
+    await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-131071" } }));
+    for (let i = 0; i < 20 && !bw.timing.summary().native.firstByte.count; i += 1) await sleep(10);
+    const own = bw.timing.summary().native;
+    assert.equal(own.firstByte.count, 1);
+    assert.equal(own.hosts[0].host, host);
+    assert.equal(own.hosts[0].kBps > 0, true, "128 KB is enough to give a speed");
+    setSettings({ devTools: true });
 
     // While a jump runs without acceleration, the player's requests go the usual way.
     const before = bw.stats.counters.acceleratedRequests;
@@ -735,6 +762,156 @@ test("the seek comparison times jumps with and without acceleration, and puts th
   } finally {
     bw.compare.timing.settleMs = 2000;
     bw.compareOff = false;
+    delete context.document.querySelector;
+    setSettings({});
+  }
+});
+
+test("a host that was slow once is checked again by prefetch, the player's own host first", async () => {
+  await fresh();
+  setSettings({});
+  const own = "upos-sz-mirrorcos.bilivideo.com";
+  const other = "upos-sz-mirrorcoso1.bilivideo.com";
+  const fast = ["upos-sz-mirrorali.bilivideo.com", "upos-sz-mirrorhw.bilivideo.com", "upos-sz-mirror08c.bilivideo.com"];
+  for (const host of fast) bw.hosts.success(host, 4 * 1024 * 1024, 400);
+  // Both slow ones were measured long ago (remembered from an earlier page).
+  storage.set("biliweaver:hosts", JSON.stringify({ [own]: { at: Date.now(), speed: 0.05, coolUntil: 0 }, [other]: { at: Date.now(), speed: 0.04, coolUntil: 0 } }));
+  bw.hosts.recall();
+  const candidates = [...fast, other, own].map((host) => ({ host, own: host === own }));
+  const plain = Array.from({ length: 24 }, () => bw.hosts.pick(candidates).host);
+  assert.ok(!plain.includes(own) && !plain.includes(other), "what the player waits for never goes to a stale slow host");
+  const prefetch = Array.from({ length: 8 }, () => bw.hosts.pick(candidates, new Set(), { explore: true }));
+  assert.equal(prefetch.filter((item) => item.explored).length, 1, "one prefetch pick in eight checks again");
+  assert.equal(prefetch.find((item) => item.explored).host, own, "the player's own host first");
+  // Once measured again it is fresh, and fast now: it simply wins on speed.
+  bw.hosts.success(own, 4 * 1024 * 1024, 200);
+  assert.equal(bw.hosts.pick(candidates).host, own);
+  const next = Array.from({ length: 8 }, () => bw.hosts.pick(candidates, new Set(), { explore: true })).find((item) => item.explored);
+  assert.equal(next?.host, other, "then the other stale host");
+  bw.hosts.reset();
+  storage.delete("biliweaver:hosts");
+
+  // Through the downloader: prefetch pieces reach the stale host and say so.
+  await fresh();
+  bw.guard.reset();
+  resetCdn(healthy());
+  bw.transfer.ramp.ms = 0;
+  try {
+    setSettings({ prefetch: true, devTools: true, bufferSeconds: 45 });
+    withVideo({ isConnected: true, currentTime: 0, duration: 600 });
+    bw.media.update(false);
+    bw.media.setBitrate(bw.util.fileKey(mediaUrl), 800 * 1024);
+    // About 1 MB prefetch pieces, and a check on every second one, so a few are enough.
+    bw.hosts.explore.every = 2;
+    for (const host of ["upos-sz-mirrorali.bilivideo.com", "upos-sz-mirrorhw.bilivideo.com", "upos-sz-mirror08c.bilivideo.com"]) bw.hosts.success(host, 512 * 1024, 1000);
+    storage.set("biliweaver:hosts", JSON.stringify({ [own]: { at: Date.now(), speed: 0.01, coolUntil: 0 } }));
+    bw.hosts.recall();
+    bw.timing.reset();
+    const before = requests.length;
+    await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-1048575" } }));
+    for (let i = 0; i < 80 && bw.slots.inUse + bw.slots.queued; i += 1) await sleep(25);
+    assert.ok(served(requests.slice(before)).some((item) => item.host === own), "the stale host got a prefetch piece");
+    assert.ok(bw.timing.summary().piece.explored >= 1);
+    assert.ok(bw.hosts.get(own).samples >= 1, "and has a fresh measurement");
+  } finally {
+    bw.hosts.explore.every = 8;
+    bw.transfer.ramp.ms = 4000;
+    delete context.document.querySelector;
+    storage.delete("biliweaver:hosts");
+    setSettings({});
+  }
+});
+
+test("the timing report says why hosts failed, without addresses", async () => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn({ "upos-sz-mirrorcos.bilivideo.com": { status: 403 }, "upos-sz-mirrorali.bilivideo.com": {} });
+  setSettings({ prefetch: false, devTools: true, cdn: "original" });
+  bw.vod.scan(playurlAnswer);
+  bw.hosts.success("upos-sz-mirrorcos.bilivideo.com", 4 * 1024 * 1024, 100);
+  await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-262143" } }));
+  const report = timingReport();
+  const cos = report.hosts.find((item) => item.host === "upos-sz-mirrorcos.bilivideo.com");
+  assert.equal(cos.lastError, "HTTP 403");
+  assert.ok(report.errors.some((item) => item.host === "upos-sz-mirrorcos.bilivideo.com" && item.message === "HTTP 403"), JSON.stringify(report.errors));
+  assert.ok(!/upgcxcode|upsig|deadline/.test(JSON.stringify(report.errors)));
+  bw.guard.reset();
+  setSettings({});
+});
+
+test("host memory keeps good speeds and hard errors, not a passing timeout", async () => {
+  await fresh();
+  bw.guard.reset();
+  setSettings({});
+  storage.delete("biliweaver:hosts");
+  const timedOut = "upos-sz-mirrorcos.bilivideo.com";
+  const forbidden = "upos-sz-mirrorali.bilivideo.com";
+  bw.hosts.success(timedOut, 4 * 1024 * 1024, 400);
+  const good = bw.hosts.get(timedOut).speed;
+  bw.hosts.failure(timedOut, "no answer in 8 s");
+  bw.hosts.failure(forbidden, "HTTP 403", { hard: true });
+  const now = Date.now();
+  bw.hosts.remember(now);
+  const saved = JSON.parse(storage.get("biliweaver:hosts"));
+  assert.ok(Math.abs(saved[timedOut].speed - good) < 0.01, `the speed before the timeout is kept: ${saved[timedOut].speed} vs ${good}`);
+  assert.equal(saved[timedOut].coolUntil, 0, "a timeout's cooldown is not carried to the next page");
+  assert.ok(saved[forbidden].coolUntil > now, "a 403 is");
+  bw.hosts.reset();
+  bw.hosts.recall(now);
+  assert.equal(bw.hosts.usable(timedOut), true);
+  assert.equal(bw.hosts.usable(forbidden), false);
+  bw.hosts.reset();
+  bw.guard.reset();
+  storage.delete("biliweaver:hosts");
+});
+
+test("when no host answers, the engine steps aside and the player's request goes out itself", async () => {
+  await fresh();
+  bw.guard.reset();
+  const stuck = {};
+  for (const host of Object.keys(healthy())) stuck[host] = { latency: 600 };
+  resetCdn(stuck);
+  setSettings({ prefetch: false });
+  bw.transfer.timeouts.headerMs = 150;
+  bw.transfer.timeouts.urgentHeaderMs = 150;
+  try {
+    const began = Date.now();
+    same(await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-262143" } })), 0, 262143);
+    assert.ok(Date.now() - began < 4000, `answered in ${Date.now() - began} ms, not after host after host`);
+    assert.equal(bw.guard.paused(), true);
+    assert.equal(bw.guard.snapshot().pausedReason, "network");
+    assert.ok(bw.recentErrors().some((item) => item.kind === "paused" && /no answer/.test(item.message)));
+    const before = bw.stats.counters.acceleratedRequests;
+    await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=262144-524287" } }));
+    assert.equal(bw.stats.counters.acceleratedRequests, before, "while stepping aside, requests go the ordinary way");
+  } finally {
+    bw.transfer.timeouts.headerMs = 8000;
+    bw.transfer.timeouts.urgentHeaderMs = 3000;
+    bw.guard.reset();
+    setSettings({});
+  }
+});
+
+test("every range asked for is whole bytes, even with a fractional bit rate", async () => {
+  await fresh();
+  bw.guard.reset();
+  const strict = {};
+  for (const [host, value] of Object.entries(healthy())) strict[host] = { ...value, strict: true };
+  resetCdn(strict);
+  setSettings({ prefetch: true, bufferSeconds: 45 });
+  withVideo({ isConnected: true, currentTime: 0.37, duration: 600 });
+  bw.media.update(false);
+  // 3024722 bit/s is 378090.25 bytes a second: the prefetch window ends inside a byte.
+  bw.media.setBitrate(bw.util.fileKey(mediaUrl), 3024722);
+  try {
+    await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-1048575" } }));
+    for (let i = 0; i < 80 && bw.slots.inUse + bw.slots.queued; i += 1) await sleep(25);
+    const ranges = requests.map((item) => item.range);
+    assert.ok(ranges.length > 2, "prefetch went out");
+    const broken = ranges.filter((range) => !/^bytes=\d+-\d+$/.test(range));
+    assert.deepEqual(broken, [], "no range with a fraction of a byte");
+    assert.ok(Object.keys(strict).every((host) => bw.hosts.get(host).errors === 0), "and no host was held at fault");
+  } finally {
     delete context.document.querySelector;
     setSettings({});
   }

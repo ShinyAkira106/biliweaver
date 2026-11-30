@@ -47,6 +47,7 @@ function aggregate(tabId) {
     if (guard && typeof guard === "object") {
       const merged = out.protection || { paused: false, resumeInMs: 0, threadLimit: null, autoThreads: null, hlsFallback: false, prefetchHeld: null };
       merged.paused = merged.paused || guard.paused === true;
+      if (guard.paused === true) merged.pausedReason = String(guard.pausedReason || "").slice(0, 120);
       merged.resumeInMs = Math.max(merged.resumeInMs, Number(guard.resumeInMs) || 0);
       if (guard.threadLimit) merged.threadLimit = merged.threadLimit ? Math.min(merged.threadLimit, guard.threadLimit) : guard.threadLimit;
       if (guard.autoThreads) merged.autoThreads = Math.max(merged.autoThreads || 0, guard.autoThreads);

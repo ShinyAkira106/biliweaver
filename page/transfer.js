@@ -23,7 +23,9 @@
   // Video and audio are loaded ahead at the same time, so each may use this share.
   const FILE_SHARE = 0.4;
   const MAX_ATTEMPTS = 6;
-  const HEADER_TIMEOUT_MS = 8000;
+  // How long a host may take to answer. What the player is stalled on waits less: a host
+  // that slow is better replaced at once. Tests shorten these.
+  const timeouts = { headerMs: 8000, urgentHeaderMs: 3000 };
   const MIN_SPEED_FOR_TIMEOUT = 24 * 1024; // bytes per second before a piece counts as stalled
   // Right after the video starts or seeks, small pieces bring the first bytes sooner.
   const STARTUP_PIECE = 128 * 1024;
@@ -110,7 +112,7 @@
   // start, the bytes that did arrive go with the error (`partial`), so the next attempt
   // only asks for the rest.
   // ---------------------------------------------------------------------------------
-  async function requestPiece(file, candidate, start, end, outerSignal) {
+  async function requestPiece(file, candidate, start, end, outerSignal, headerMs = timeouts.headerMs) {
     const controller = new AbortController();
     const abortFromOuter = () => controller.abort();
     outerSignal?.addEventListener("abort", abortFromOuter, { once: true });
@@ -118,7 +120,9 @@
     const entry = hosts.get(host);
     entry.inflight += 1;
     const began = native.now();
-    let headerTimer = setTimeout(() => controller.abort(), HEADER_TIMEOUT_MS);
+    // Which of the two timers stopped the request, for the error log.
+    let abortReason = "";
+    let headerTimer = setTimeout(() => { abortReason = `no answer in ${Math.round(headerMs / 100) / 10} s`; controller.abort(); }, headerMs);
     let stallTimer = null;
     let data = null;
     let offset = 0;
@@ -162,7 +166,10 @@
       data = new Uint8Array(length);
       const reader = response.body.getReader();
       const allowedMs = Math.max(6000, (length / MIN_SPEED_FOR_TIMEOUT) * 1000);
-      stallTimer = setTimeout(() => controller.abort(), allowedMs);
+      stallTimer = setTimeout(() => {
+        abortReason = `too slow: ${Math.round(offset / 1024)} of ${Math.round(length / 1024)} KB in ${Math.round(allowedMs / 1000)} s`;
+        controller.abort();
+      }, allowedMs);
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -179,7 +186,7 @@
       return data;
     } catch (error) {
       if (outerSignal?.aborted) throw util.abortError();
-      const transfer = error instanceof TransferError ? error : new TransferError(controller.signal.aborted ? "timed out" : String(error?.message || error));
+      const transfer = error instanceof TransferError ? error : new TransferError(controller.signal.aborted ? abortReason || "timed out" : String(error?.message || error));
       if (data && offset > 0 && !transfer.hard) transfer.partial = data.subarray(0, offset);
       if (transfer.status !== 416 && !transfer.expired) hosts.failure(host, transfer.message, { hard: transfer.hard });
       throw transfer;
@@ -212,10 +219,12 @@
     let waitMs = null;
     const meta = { hedged: false, backupWon: false, winner: "", ref };
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+      // The engine stepped aside (network trouble, repeated errors): no more retries.
+      if (attempt > 0 && bw.guard.paused()) break;
       const release = await slots.acquire(ref, signal);
       if (waitMs === null) waitMs = native.now() - began;
       try {
-        let candidate = hosts.pick(candidates, tried);
+        let candidate = hosts.pick(candidates, tried, { explore: ref.priority === "low" && attempt === 0 });
         if (!candidate) {
           tried.clear();
           candidate = hosts.pick(candidates) || candidates[0];
@@ -226,7 +235,8 @@
         const data = head ? joinBytes(head, rest) : rest;
         bw.timing.add("piece", {
           ms: Math.round(native.now() - began), waitMs: Math.round(waitMs), bytes: data.byteLength, priority,
-          attempts: attempt + 1, hedged: meta.hedged, backupWon: meta.backupWon, resumedBytes: head ? head.byteLength : 0, host: meta.winner
+          attempts: attempt + 1, hedged: meta.hedged, backupWon: meta.backupWon, resumedBytes: head ? head.byteLength : 0, host: meta.winner,
+          explored: Boolean(candidate.explored)
         });
         return data;
       } catch (error) {
@@ -265,7 +275,7 @@
         signal?.addEventListener("abort", onAbort, { once: true });
         const racer = { controller };
         racers.push(racer);
-        requestPiece(file, choice, start, end, controller.signal).then(
+        requestPiece(file, choice, start, end, controller.signal, urgent ? timeouts.urgentHeaderMs : timeouts.headerMs).then(
           (data) => {
             if (!settled) Object.assign(meta, { winner: choice.host, backupWon: backup });
             finish(resolve, data);
@@ -308,6 +318,12 @@
   // Cache entries: a piece of one file, loading or loaded.
   // ---------------------------------------------------------------------------------
   function createEntry(file, candidates, start, end, priority) {
+    if (!Number.isInteger(start) || !Number.isInteger(end)) {
+      // Never ask a server for part of a byte; round inwards and say so in the log.
+      bw.log("fractional range", start, end);
+      start = Math.ceil(start);
+      end = Math.floor(end);
+    }
     const controller = new AbortController();
     const ref = { priority };
     const entry = { start, end, data: null, done: false, failed: false, waiters: 0, lastUse: Date.now(), controller, ref, promise: null };
@@ -414,7 +430,10 @@
     if (!bw.settings.prefetch || bw.media.prefetchHeld()) return;
     let position = end + 1;
     if (position >= file.total) return;
-    const limit = Math.min(file.total - 1, end + ahead);
+    // Whole bytes only: the window comes from the playback position and the bit rate, both
+    // fractional, and a Range of "bytes=12.75-..." is refused by strict servers (as a CORS
+    // error), misread by others, and needs a preflight request in any case.
+    const limit = Math.floor(Math.min(file.total - 1, end + ahead));
     while (position <= limit) {
       const entry = findEntry(file, position);
       if (entry) { position = entry.end + 1; continue; }
@@ -504,16 +523,31 @@
       }, ramp.ms);
     }
     prefetchAfter(file, candidates, start, last, last - start + 1);
+    const fromCache = pieces.every((piece) => piece.entry.done);
+    // What the player is stalled on is only answered once its first piece is in: if that
+    // piece cannot be had, the error comes before any answer, and the player's own request
+    // goes out the ordinary way instead.
+    if (priority === "urgent" && pieces.length && !pieces[0].entry.done) {
+      try {
+        await pieces[0].entry.promise;
+      } catch (error) {
+        releaseAll(true);
+        throw error;
+      }
+    }
     stats.counters.acceleratedRequests += 1;
 
     const cleanup = () => releaseAll(false);
     // Developer timing: how long the player waited for the first bytes and for all of them.
-    const fromCache = pieces.every((piece) => piece.entry.done);
     let firstByteMs = null;
-    const timed = () => bw.timing.add("request", {
-      ms: Math.round(native.now() - began), firstByteMs: Math.round(firstByteMs ?? native.now() - began),
-      bytes: last - start + 1, priority, fromCache, pieces: pieces.length
-    });
+    const timed = () => {
+      const sample = {
+        ms: Math.round(native.now() - began), firstByteMs: Math.round(firstByteMs ?? native.now() - began),
+        bytes: last - start + 1, priority, fromCache, pieces: pieces.length
+      };
+      bw.timing.add("request", sample);
+      bw.compare?.noteEngine?.(sample);
+    };
     const slice = async (piece) => {
       const data = await piece.entry.promise;
       return data.subarray(piece.from, piece.from + piece.length);
@@ -589,6 +623,7 @@
     cacheSize: () => cachedBytes,
     cacheBudget: budget,
     prefetchWindow,
-    ramp
+    ramp,
+    timeouts
   });
 })(globalThis);

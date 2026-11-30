@@ -13,6 +13,10 @@
 
   const routes = [];
   const observers = [];
+  // Watchers time requests that go out the ordinary way (for the developer timing): when
+  // the answer's headers came, when the last byte came, and how many bytes. They never
+  // change or delay the request.
+  const watchers = [];
   const PASS = Object.freeze({ pass: true });
 
   function match(request) {
@@ -34,6 +38,45 @@
         try { observer.callback(text, url); } catch (error) { bw.log("observer error", error); }
       }, () => {});
     }
+  }
+
+  function watching(request) {
+    return watchers.filter((watcher) => {
+      try { return watcher.test(request); } catch (_error) { return false; }
+    });
+  }
+  function report(list, request, sample) {
+    for (const watcher of list) {
+      try { watcher.callback({ url: request.url, ...sample }); } catch (error) { bw.log("watcher error", error); }
+    }
+  }
+  function watchFetch(list, request, pending) {
+    const began = native.now();
+    pending.then((response) => {
+      const firstByteMs = native.now() - began;
+      const done = (bytes) => report(list, request, { status: response.status, firstByteMs, ms: native.now() - began, bytes });
+      if (!response.body) return done(0);
+      // A copy of the stream, read only to count bytes; the page reads its own.
+      const reader = response.clone().body.getReader();
+      let bytes = 0;
+      const pump = () => reader.read().then(({ done: finished, value }) => {
+        if (finished) return done(bytes);
+        bytes += value.byteLength;
+        return pump();
+      });
+      pump().catch(() => {});
+    }, () => {});
+  }
+  function watchXhr(list, request, xhr) {
+    const began = native.now();
+    let firstByteMs = null;
+    const onState = () => { if (firstByteMs === null && xhr.readyState >= 2) firstByteMs = native.now() - began; };
+    xhr.addEventListener("readystatechange", onState);
+    xhr.addEventListener("loadend", (event) => {
+      xhr.removeEventListener("readystatechange", onState);
+      if (!xhr.status) return;
+      report(list, request, { status: xhr.status, firstByteMs: firstByteMs ?? native.now() - began, ms: native.now() - began, bytes: Number(event.loaded) || 0 });
+    }, { once: true });
   }
 
   function makeResponse(body, { status = 200, statusText = "", headers = {}, url = "" } = {}) {
@@ -67,6 +110,8 @@
     const handler = match(request);
     if (!handler) {
       const pending = native.fetch(input, init);
+      const list = watching(request);
+      if (list.length) watchFetch(list, request, pending);
       if (observers.some((observer) => observer.test(request.url))) {
         pending.then((response) => notify(request.url, () => response.clone().text()), () => {});
       }
@@ -144,6 +189,8 @@
         runVirtual(this, state, handler, request, body);
         return undefined;
       }
+      const list = watching(request);
+      if (list.length) watchXhr(list, request, this);
       if (observers.some((observer) => observer.test(state.url))) {
         this.addEventListener("load", () => {
           notify(state.url, async () => {
@@ -284,6 +331,7 @@
     PASS,
     addRoute(route) { routes.push(route); },
     observe(test, callback) { observers.push({ test, callback }); },
+    watch(test, callback) { watchers.push({ test, callback }); },
     makeResponse
   });
 })(globalThis);

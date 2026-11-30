@@ -62,7 +62,13 @@
     });
   }
 
+  // What went out during the jump in progress: the player's own requests (off) or
+  // Biliweaver's answers (on), so each jump can say how soon its first bytes came.
+  let current = null;
+  const natives = [];
+
   async function run(onProgress) {
+    natives.length = 0;
     const video = bw.media.video();
     const duration = Number(video?.duration);
     if (!video || !Number.isFinite(duration) || duration <= 0) return { ok: false, reason: "noVideo" };
@@ -79,13 +85,16 @@
         // Something the player kept from before is no test; move on a little.
         for (let tries = 0; tries < 3 && buffered(video, position); tries += 1) position = Math.min(duration - 5, position + 37);
         bw.compareOff = mode === "off";
+        current = { mode, began: Date.now(), firstByteMs: null, host: "" };
         const ms = await seekOnce(video, position);
-        seeks.push({ mode, position, ms });
+        seeks.push({ mode, position, ms, firstByteMs: current.firstByteMs, host: current.host });
+        current = null;
         onProgress(i + 1, places.length);
         if (ms === null) break;
         await sleep(timing.settleMs);
       }
     } finally {
+      current = null;
       bw.compareOff = false;
       try { video.currentTime = original; } catch (_error) {}
     }
@@ -101,6 +110,12 @@
       on: { count: on.length, p50: onMs, max: Math.max(...on) },
       off: { count: off.length, p50: offMs, max: Math.max(...off) },
       faster: onMs > 0 ? Math.round((offMs / onMs) * 10) / 10 : null,
+      firstByte: {
+        on: median(seeks.filter((seek) => seek.mode === "on" && seek.firstByteMs !== null).map((seek) => seek.firstByteMs)),
+        off: median(seeks.filter((seek) => seek.mode === "off" && seek.firstByteMs !== null).map((seek) => seek.firstByteMs))
+      },
+      // Where the player's own requests went during the jumps without acceleration.
+      nativeHosts: bw.timing.hostSummary(natives),
       seeks
     };
   }
@@ -111,6 +126,14 @@
     last: null,
     get running() { return running !== null; },
     targets,
+    noteNative(sample) {
+      if (!running) return;
+      natives.push(sample);
+      if (current?.mode === "off" && current.firstByteMs === null) Object.assign(current, { firstByteMs: sample.firstByteMs, host: sample.host });
+    },
+    noteEngine(sample) {
+      if (current?.mode === "on" && current.firstByteMs === null && !sample.fromCache) current.firstByteMs = sample.firstByteMs;
+    },
     start(onProgress = () => {}) {
       if (!running) {
         running = run(onProgress)
