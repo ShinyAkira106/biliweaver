@@ -15,10 +15,14 @@
   const bw = root.__biliweaver;
   if (!bw || bw.compare) return;
   const { native } = bw;
-  const MAX_SEEKS = 8;
+  const MAX_SEEKS = 12;
   const MIN_SEEKS = 4;
-  const ORDER = ["on", "off", "off", "on", "on", "off", "off", "on"];
+  // Six jumps with acceleration and six without, in blocks, so a slow drift favours neither side.
+  const ORDER = ["on", "off", "off", "on", "on", "off", "off", "on", "on", "off", "off", "on"];
   const timing = { settleMs: 2000, timeoutMs: 15000 };
+  // The first bytes of a jump that came back this fast (ms) did not cross the network: the
+  // browser's HTTP cache held them (a video watched before), which tests nothing.
+  const CACHE_HIT_MS = 20;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const median = (values) => {
@@ -62,6 +66,38 @@
     });
   }
 
+  // A jump more than 2.5 times the median of its side is a stall, not the seek itself: it
+  // is left out of that side, and the result says how many were left out. Needs at least
+  // four jumps on a side, and never leaves fewer than three.
+  const OUTLIER_FACTOR = 2.5;
+  function trim(values) {
+    if (values.length < 4) return { kept: values, dropped: 0 };
+    const middle = median(values);
+    const kept = values.filter((value) => value <= middle * OUTLIER_FACTOR);
+    if (kept.length < 3) return { kept: values, dropped: 0 };
+    return { kept, dropped: values.length - kept.length };
+  }
+  // The numbers for a finished run, from its jumps alone (also used by the tests).
+  function summarize(seeks) {
+    // A jump that landed on data the player already held tests nothing: left out.
+    const timed = (mode) => seeks.filter((seek) => seek.mode === mode && seek.ms !== null && !seek.warm).map((seek) => seek.ms);
+    const onAll = trim(timed("on"));
+    const offAll = trim(timed("off"));
+    const onMs = median(onAll.kept);
+    const offMs = median(offAll.kept);
+    const firstByte = (mode) => median(seeks.filter((seek) => seek.mode === mode && seek.firstByteMs !== null && !seek.warm).map((seek) => seek.firstByteMs));
+    const warm = seeks.filter((seek) => seek.warm).length;
+    if (!onAll.kept.length || !offAll.kept.length) return { ok: false, reason: "warm", warm };
+    return {
+      ok: true,
+      warm,
+      on: { count: onAll.kept.length, p50: onMs, max: Math.max(...onAll.kept), dropped: onAll.dropped },
+      off: { count: offAll.kept.length, p50: offMs, max: Math.max(...offAll.kept), dropped: offAll.dropped },
+      faster: onMs > 0 ? Math.round((offMs / onMs) * 10) / 10 : null,
+      firstByte: { on: firstByte("on"), off: firstByte("off") }
+    };
+  }
+
   // What went out during the jump in progress: the player's own requests (off) or
   // Biliweaver's answers (on), so each jump can say how soon its first bytes came.
   let current = null;
@@ -84,36 +120,33 @@
         let position = places[i];
         // Something the player kept from before is no test; move on a little.
         for (let tries = 0; tries < 3 && buffered(video, position); tries += 1) position = Math.min(duration - 5, position + 37);
+        const warm = buffered(video, position);
         bw.compareOff = mode === "off";
         current = { mode, began: Date.now(), firstByteMs: null, host: "" };
         const ms = await seekOnce(video, position);
-        seeks.push({ mode, position, ms, firstByteMs: current.firstByteMs, host: current.host });
-        current = null;
+        const record = { mode, position, ms, warm, firstByteMs: null, host: "" };
+        seeks.push(record);
         onProgress(i + 1, places.length);
+        // The jump's requests may still be on their way when the video reports "seeked", so
+        // what they showed is read after the pause. Warm: the player already held the place,
+        // the browser's HTTP cache answered at once, or Biliweaver's own piece cache did.
+        if (ms !== null) await sleep(timing.settleMs);
+        record.firstByteMs = current.firstByteMs;
+        record.host = current.host;
+        // (Only when nothing at all went to the network: a stray answer from the piece cache, say for the sound, does not count.)
+        if ((current.cached && current.firstByteMs === null) || (current.firstByteMs !== null && current.firstByteMs <= CACHE_HIT_MS)) record.warm = true;
+        current = null;
         if (ms === null) break;
-        await sleep(timing.settleMs);
       }
     } finally {
       current = null;
       bw.compareOff = false;
       try { video.currentTime = original; } catch (_error) {}
     }
-    const timed = (mode) => seeks.filter((seek) => seek.mode === mode && seek.ms !== null).map((seek) => seek.ms);
-    const on = timed("on");
-    const off = timed("off");
     if (seeks.some((seek) => seek.ms === null)) return { ok: false, reason: "timeout", at: Date.now(), seeks };
-    const onMs = median(on);
-    const offMs = median(off);
     return {
-      ok: true,
+      ...summarize(seeks),
       at: Date.now(),
-      on: { count: on.length, p50: onMs, max: Math.max(...on) },
-      off: { count: off.length, p50: offMs, max: Math.max(...off) },
-      faster: onMs > 0 ? Math.round((offMs / onMs) * 10) / 10 : null,
-      firstByte: {
-        on: median(seeks.filter((seek) => seek.mode === "on" && seek.firstByteMs !== null).map((seek) => seek.firstByteMs)),
-        off: median(seeks.filter((seek) => seek.mode === "off" && seek.firstByteMs !== null).map((seek) => seek.firstByteMs))
-      },
       // Where the player's own requests went during the jumps without acceleration.
       nativeHosts: bw.timing.hostSummary(natives),
       seeks
@@ -126,13 +159,16 @@
     last: null,
     get running() { return running !== null; },
     targets,
+    summarize,
     noteNative(sample) {
       if (!running) return;
       natives.push(sample);
       if (current?.mode === "off" && current.firstByteMs === null) Object.assign(current, { firstByteMs: sample.firstByteMs, host: sample.host });
     },
     noteEngine(sample) {
-      if (current?.mode === "on" && current.firstByteMs === null && !sample.fromCache) current.firstByteMs = sample.firstByteMs;
+      if (current?.mode !== "on") return;
+      if (sample.fromCache) current.cached = true;
+      else if (current.firstByteMs === null) current.firstByteMs = sample.firstByteMs;
     },
     start(onProgress = () => {}) {
       if (!running) {

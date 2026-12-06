@@ -27,6 +27,7 @@ const SECTIONS = [
     { key: "audio", type: "switch", title: "audio", desc: "audioDesc" },
     { key: "bufferSeconds", type: "select", number: true, title: "bufferSeconds", desc: "bufferSecondsDesc", options: () => Settings.BUFFER_CHOICES_S.map((value) => [value, I18n.t(lang, "secondsOption").replace("{n}", String(value))]) },
     { key: "secondaryBuffer", type: "switch", title: "secondaryBuffer", desc: "secondaryBufferDesc" },
+    { key: "keepPlayed", type: "switch", title: "keepPlayed", desc: "keepPlayedDesc" },
     { key: "avoidPcdn", type: "switch", title: "avoidPcdnLong", desc: "avoidPcdnDesc" }
   ] },
   { id: "cdn", nav: "navCdn", rows: [

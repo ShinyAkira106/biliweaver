@@ -10,7 +10,9 @@
 //   uses HLS (fMP4 first);
 //   every time the player loads the HLS playlist, the newest segments it lists start
 //   downloading at once, in parallel, and the player's own request for one of them is
-//   answered from that download.
+//   answered from that download;
+//   a finished playlist (a replay or a clip) has no newest segments: the ones after the
+//   segment the player asks for load ahead instead.
 (function defineBiliweaverLive(root) {
   "use strict";
   const bw = root.__biliweaver;
@@ -250,7 +252,13 @@
   const SEGMENT_TTL_MS = 90 * 1000;
   const MAX_SEGMENTS = 32;
   const AHEAD = 3;
+  // A finished playlist (a replay or a clip: it ends with #EXT-X-ENDLIST) has no live edge.
+  // The player walks through it from wherever it starts or seeks to, so the segments after
+  // the one it just asked for are loaded ahead instead of the last ones.
+  const REPLAY_AHEAD = 6;
   const segments = new Map(); // absolute URL → { promise, at, used }
+  const replays = new Map(); // segment URL → { list, index } for finished playlists
+  const MAX_REPLAY_SEGMENTS = 4000;
 
   function expire() {
     const now = Date.now();
@@ -259,11 +267,12 @@
   }
 
   function parsePlaylist(text, base) {
-    const out = { map: null, segments: [], master: false };
+    const out = { map: null, segments: [], master: false, ended: false };
     for (const raw of String(text).split(/\r?\n/)) {
       const line = raw.trim();
       if (!line) continue;
       if (line.startsWith("#EXT-X-STREAM-INF")) out.master = true;
+      if (line.startsWith("#EXT-X-ENDLIST")) out.ended = true;
       if (line.startsWith("#EXT-X-MAP")) {
         const uri = /URI="([^"]+)"/.exec(line)?.[1];
         if (uri) out.map = new URL(uri, base).href;
@@ -382,11 +391,29 @@
     if (playlist.master) return;
     expire();
     if (playlist.map) prefetchSegment(playlist.map);
+    if (playlist.ended) {
+      rememberReplay(playlist.segments);
+      for (const segment of playlist.segments.slice(0, AHEAD)) prefetchSegment(segment);
+      return;
+    }
     for (const segment of playlist.segments.slice(-AHEAD)) prefetchSegment(segment);
   });
 
+  function rememberReplay(list) {
+    if (replays.size + list.length > MAX_REPLAY_SEGMENTS) replays.clear();
+    list.forEach((url, index) => replays.set(url, { list, index }));
+  }
+  // The player asked for a segment of a finished playlist: the ones after it start loading.
+  function replayAhead(url) {
+    const found = replays.get(url);
+    if (!found || !active() || bw.guard.paused() || !bw.settings.prefetch) return;
+    expire();
+    for (const next of found.list.slice(found.index + 1, found.index + 1 + REPLAY_AHEAD)) prefetchSegment(next);
+  }
+
   intercept.addRoute((request) => {
     if (request.method !== "GET" || request.headers.has("range")) return null;
+    replayAhead(request.url);
     const entry = segments.get(request.url);
     if (!entry || entry.used) return null;
     return async () => {
@@ -405,5 +432,5 @@
     };
   });
 
-  bw.live = Object.freeze({ transformPlayInfo, parsePlaylist, segments, markHlsFailed, hlsFailedHere, fetchSegment, alternatesFor });
+  bw.live = Object.freeze({ replays, transformPlayInfo, parsePlaylist, segments, markHlsFailed, hlsFailedHere, fetchSegment, alternatesFor });
 })(globalThis);

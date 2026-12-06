@@ -4,6 +4,40 @@
 
 Full notes for every version (Chinese, English and Japanese) are on the [Releases](https://github.com/ShinyAkira106/biliweaver/releases) page; this file is the short summary.
 
+## 1.9.6 (2026-12-06)
+
+**连接中途被切断不再惩罚线路**：真实测试里 akamaized 偶尔在传到一半时断开（`body ended after …`，1 到 4 次，占请求不到 1%），引擎会从已收到的字节接着下，但这条最快的线路会被冷却 3 秒、速度减半，剩下的部分还被交给别的线路。现在，对一直表现良好的线路，传输中途的一次断开只记录、速度小幅下降 15%，不冷却，剩下的部分先问同一条线路；连续三次没有成功就按失败处理。
+
+**A dropped connection no longer punishes a host**: in real tests akamaized now and then closed the connection partway through a body (`body ended after …`, 1 to 4 times, under 1% of requests). The engine resumed from the bytes received, but that fastest host was cooled down for 3 seconds and its speed halved, and the rest went to another host. Now, for a host that has been serving well, one drop mid body is only logged and dips its speed by 15%, with no cooldown, and the rest is asked of the same host first; three in a row with no success between them count as a failure.
+
+**保留看过的部分**：新设置“保留看过的部分”，默认打开。已经播放过的部分多留在内存里（最多 128 MB，内存小的电脑 64 或 32 MB），不占用提前下载的预算，往回拖到刚看过的位置不用重新下载。
+
+**Keep played data**: a new setting, on by default. Parts already played stay in memory beyond the budget (up to 128 MB, 64 or 32 MB on computers with less memory), so dragging back to something just watched needs no new download.
+
+**直播回放和剪辑**：带结束标记的播放列表（回放、剪辑）不再下载最后几段，而是在播放器请求某一段时提前下载它后面的 6 段。
+
+**Replays and clips**: a playlist with an end mark (a replay or clip) no longer loads its last segments; when the player asks for a segment, the 6 after it load ahead.
+
+**对比拖动不再被缓存干扰**：跳到播放器已经持有数据的位置，或者首字节在 20 毫秒内就回来（浏览器的 HTTP 缓存，看过的视频常见），或者完全没有走网络，这次跳转不计入结果；全部如此时会提示换一个没看过的视频或清掉缓存。查清了早先一次测试里紧急请求为 0 的原因：那个视频已经被播放器和浏览器缓存完整保存。另外修正了一个计时问题：文件的第一次请求被误记成命中缓存。
+
+**The comparison ignores cached data**: a jump onto data the player already held, one whose first bytes came back within 20 ms (the browser's HTTP cache, common for a video watched before), or one that sent nothing over the network, is left out of the result; when every jump is like that, it says to try a video you have not watched or to clear the cache. This explains the zero urgent requests in an earlier test: that video was already held in full by the player and the browser cache. A timing slip is fixed too: the first request for a file was wrongly recorded as a cache hit.
+
+**紧急分片按首字节时间选线路**：每台主机记录它开始回应的时间。拖动后的紧急分片按“首字节时间加上下载时间”挑选主机，而不只看吞吐量，所以小分片会先走回应快的主机（比如 cosov），大分片仍然走吞吐高的主机。
+
+**Urgent pieces choose hosts by first byte**: each host now records how soon it starts answering. Urgent pieces after a seek pick the host with the lowest first byte plus download time, not throughput alone, so small pieces go to the host that answers fastest (such as cosov) and large ones still go to the highest-throughput host.
+
+**对比拖动更稳**：每边跳 6 次（共 12 次）。某次跳转超过同一边中位数的 2.5 倍，视为卡顿，不计入中位数，结果里会写明去掉了几次。
+
+**Steadier Compare seeks**: six jumps per side (12 in all). A jump more than 2.5 times the median of its side is treated as a stall and left out of that median; the result says how many were left out.
+
+**预取分片上限降到 2 MB**：实际报告里，最大的预取分片会让之后的请求等得最久，所以上限从 4 MB 降到 2 MB。自动增加线程仍然默认关闭：真实流量上还没有开着它测过，没有证据表明它会更快。
+
+**Prefetch pieces capped at 2 MB**: in the real reports the largest prefetch pieces made the next request wait longest, so the cap drops from 4 MB to 2 MB. Automatic threads stay off by default: they have not been measured on real traffic, so there is no evidence yet that they would be faster.
+
+开发者报告的主机列表里新增每台主机的首字节时间（firstByteMs）。
+
+The developer report's host list now includes each host's first byte time (firstByteMs).
+
 ## 1.9.5 (2026-11-30)
 
 **提前下载的字节范围修正**：提前下载的终点由播放位置和码率算出，这两个数都带小数，导致部分请求的 Range 变成了“bytes=204690048.75-...”这样的非整数。严格的服务器（比如部分 cosov 节点）会直接拒绝，浏览器报成 CORS 错误；另一些服务器会自己取整，返回的范围对不上，报“bad Content-Range”；而且这种请求每次都要先发预检请求。现在所有范围都是整数字节。这个问题从“预缓冲时长”加入时就存在。

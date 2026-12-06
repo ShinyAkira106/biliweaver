@@ -1,6 +1,6 @@
 {
   "name": "biliweaver",
-  "version": "1.9.5",
+  "version": "1.9.6",
   "private": true,
   "description": "Chrome extension that speeds up bilibili video buffering with parallel multi-CDN range downloads.",
   "license": "MIT",

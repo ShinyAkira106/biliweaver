@@ -795,7 +795,7 @@
     if (compareState.running) {
       text = compareState.total ? t("compareRunning").replace("{done}", String(compareState.done)).replace("{total}", String(compareState.total)) : t("compareStarting");
     } else if (result && !result.ok) {
-      const key = { tooShort: "compareTooShort", noVideo: "compareNoVideo", disabled: "compareDisabled", paused: "comparePaused", timeout: "compareTimeout" }[result.reason] || "compareError";
+      const key = { tooShort: "compareTooShort", noVideo: "compareNoVideo", disabled: "compareDisabled", paused: "comparePaused", timeout: "compareTimeout", warm: "compareWarm" }[result.reason] || "compareError";
       text = t(key).replace("{n}", String(result.minutes || ""));
     }
     if (note.textContent !== text) note.textContent = text;

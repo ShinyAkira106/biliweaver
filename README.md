@@ -124,6 +124,12 @@ After repeated errors on a page, Biliweaver steps aside for 5 minutes so request
 
 同じページでエラーが続くと、Biliweaver は 5 分間高速化を止め、リクエストを元の方法で送ります。理由はパネルに表示され、「今すぐ再開」もできます。CDN が制限をかけたとき（429、またはそれまで正常だったホストからの 403）はスレッド数を半分にし、1 分ごとに 1 段階ずつ戻します。ライブ配信で HLS が再生できない場合は、その配信を 1 日 FLV で再生します。短時間に 3 つの異なるホストが応答しない場合は回線自体が止まっている可能性が高いため、Biliweaver は 1 分間高速化を控え、ホストを順に試す代わりにプレーヤー自身に取得させます。
 
+线路在传输中途偶尔断开一次，不算它出错：只记录，不冷却，剩下的部分先问同一条线路；连续三次才按失败处理。
+
+A host that now and then drops a connection partway through a download is not counted as failing: it is only logged, not cooled down, and the rest is asked of the same host first; three in a row count as a failure.
+
+回線が転送の途中で一度切れても、そのホストは失敗とは数えません。記録するだけでクールダウンはせず、残りは同じホストにまず要求します。3 回続けて切れた場合に失敗として扱います。
+
 ### 省流量和省内存 / Saving data and memory / 通信量とメモリの節約
 
 视频暂停时、浏览器开启省流量模式时，会停止提前下载；缓存上限也会按电脑内存大小自动调整。
@@ -147,6 +153,22 @@ Prefetch loads up to a set number of seconds past the playback position: 30, 45,
 Experimental and off by default. When the browser's video buffer is full, what was downloaded ahead waits in memory, up to 512 MB. 4K and 8K can buffer further, and seeking to a part already downloaded needs no new download. When it is on, the panel shows how many seconds are waiting in memory.
 
 実験的な機能で、既定ではオフです。ブラウザの動画バッファに入りきらない分を、最大 512 MB までメモリに保持します。4K や 8K でも長く先読みでき、取得済みの位置へシークしても再ダウンロードしません。オンにすると、メモリにある秒数がパネルに表示されます。
+
+### 保留看过的部分 / Keep played data / 再生済みを保持
+
+默认打开。已经播放过的部分多留在内存里（最多 128 MB，内存小的电脑会少一些），而且不占用提前下载的内存预算，所以往回拖到刚看过的位置不用重新下载。可以在设置页的“视频”里关掉。
+
+On by default. Parts you have already watched stay in memory (up to 128 MB, less on computers with little memory), and they do not take from the memory used for loading ahead, so dragging back to something just watched needs no new download. It can be turned off under Video on the settings page.
+
+既定でオンです。再生済みの部分をメモリに残します（最大 128 MB、メモリの少ないパソコンでは少なめ）。先読み用のメモリは減らないので、見たばかりの位置へ戻っても再ダウンロードしません。設定ページの「動画」でオフにできます。
+
+### 直播回放和剪辑 / Replays and clips / リプレイとクリップ
+
+直播间里播放已经结束的回放或剪辑时，播放列表带有结束标记，没有“最新的几段”。Biliweaver 现在会在播放器请求某一段时，提前下载它后面的 6 段，跟随“直播加速”开关。以前这类列表会去下载最后几段，对回放没有用。
+
+When a live room plays a finished replay or clip, its playlist carries an end mark and has no newest segments. Biliweaver now loads the 6 segments after the one the player asks for, following the live acceleration switch. Before, such a list loaded its last few segments, which does nothing for a replay.
+
+ライブ配信ページで終了済みのリプレイやクリップを再生するとき、プレイリストには終了マークがあり、最新のセグメントはありません。プレーヤーが要求したセグメントの後ろ 6 つを先読みします（ライブ高速化のスイッチに従います）。これまでは最後の数個を取得しており、リプレイには役立ちませんでした。
 
 ### 阻止使用国际版 / Stay on the mainland site / 国際版を使わない
 
@@ -222,15 +244,15 @@ On by default; it can be switched off under CDN routes in the settings. Biliweav
 
 默认关闭，在设置页“开发者”里打开。打开后，Biliweaver 会记录真实播放时的耗时：从打开页面到出第一帧、拖动后多久出画面、卡顿的次数和总时长、播放器等第一批数据要多久、每个分片花的时间（包括备份副本和断点续传），以及直播分片的时间。加速关闭时也会记录画面相关的耗时，所以同一个页面开、关各测一次就能对比。播放器面板里会多出“耗时”一页，显示中位数、p90 和次数，可以一键复制完整报告；导出的诊断信息里也会带上这些数据。只记录主机名，不记录视频地址和标题。提交 [Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) 时附上报告，能帮助判断加速在你的网络上效果如何。
 
-“耗时”页里还有“对比拖动”按钮。点一下，Biliweaver 会在当前视频里跳 8 次，按开、关、关、开的顺序一半开着加速、一半关着，每次都跳到前面还没下载的地方，然后显示两边拖动时间和首字节时间的中位数、快了或慢了多少倍，以及关闭加速时播放器自己用的是哪条线路、速度多快。加速关闭时，“耗时”报告也会记下播放器自己的请求用了哪些线路。关闭加速只在这个页面里临时生效，不会改动你的设置，测完后视频会回到原来的位置。视频至少要五六分钟长。
+“耗时”页里还有“对比拖动”按钮。点一下，Biliweaver 会在当前视频里跳 12 次，按开、关、关、开的顺序（重复三次）一半开着加速、一半关着，每次都跳到前面还没下载的地方，然后显示两边拖动时间和首字节时间的中位数、快了或慢了多少倍，以及关闭加速时播放器自己用的是哪条线路、速度多快。加速关闭时，“耗时”报告也会记下播放器自己的请求用了哪些线路。关闭加速只在这个页面里临时生效，不会改动你的设置，测完后视频会回到原来的位置。视频至少要五六分钟长，而且最好是没看过的：跳到播放器或浏览器缓存里已有数据的位置不计入结果。
 
 Off by default; switch it on under Developer in the settings. Biliweaver then records how long real playback takes: from opening the page to the first frame, from a seek to the picture, how many stalls and for how long in total, how long the player waits for its first bytes, how long each piece takes (backup copies and resumed pieces included), and how long live segments take. Picture timings are recorded with acceleration off too, so the same page can be measured both ways. The player panel gains a Timing page with the median, p90 and count, and a button that copies the full report; exported diagnostics include the numbers as well. Only host names are kept, never video addresses or titles. Attaching the report to an [issue](https://github.com/ShinyAkira106/biliweaver/issues/new) helps show how well acceleration works on your network.
 
-The Timing page also has a Compare seeks button. One click makes Biliweaver jump 8 times through the current video, half with acceleration and half without, in the order on, off, off, on, each time to a place nothing has loaded yet, and then shows the median seek time and first byte time for each side, how many times faster or slower acceleration was, and which host the player itself used without acceleration and how fast it was. With acceleration off, the Timing report also records which hosts the player's own requests used. Acceleration is turned off only inside that page for the test, your settings are never changed, and the video goes back to where it was afterwards. The video needs to be at least five or six minutes long.
+The Timing page also has a Compare seeks button. One click makes Biliweaver jump 12 times through the current video, half with acceleration and half without, in the order on, off, off, on (three times over), each time to a place nothing has loaded yet, and then shows the median seek time and first byte time for each side, how many times faster or slower acceleration was, and which host the player itself used without acceleration and how fast it was. With acceleration off, the Timing report also records which hosts the player's own requests used. Acceleration is turned off only inside that page for the test, your settings are never changed, and the video goes back to where it was afterwards. The video needs to be at least five or six minutes long, and is best one you have not watched: jumps onto data the player or the browser cache already holds are left out.
 
 既定ではオフで、設定画面の「開発者」でオンにできます。オンにすると、Biliweaver は実際の再生にかかった時間を記録します：ページを開いてから最初の映像まで、シーク後に映像が出るまで、停止の回数と合計時間、プレーヤーが最初のデータを待つ時間、各分割の時間（予備の取得や途中からの再開を含む）、ライブセグメントの時間です。映像に関する時間は高速化がオフのときも記録するので、同じページでオンとオフを比べられます。プレーヤーパネルに「所要時間」ページが加わり、中央値、p90、回数を表示し、完全なレポートをワンクリックでコピーできます。エクスポートする診断情報にも含まれます。記録するのはホスト名だけで、動画アドレスやタイトルは記録しません。[Issue](https://github.com/ShinyAkira106/biliweaver/issues/new) にレポートを添えていただくと、お使いの回線での効果を判断する助けになります。
 
-「所要時間」ページには「シークを比較」ボタンもあります。押すと、Biliweaver は現在の動画で 8 回ジャンプします。オン、オフ、オフ、オンの順に半分は高速化あり、半分はなしで、毎回まだ何も読み込まれていない場所へ移動し、それぞれのシーク時間と最初のバイトまでの時間の中央値、何倍速く（または遅く）なったか、高速化なしのときプレーヤー自身が使ったホストとその速度を表示します。高速化がオフのときは、プレーヤー自身のリクエストが使ったホストも「所要時間」レポートに記録します。高速化のオフはそのページの中だけの一時的なもので、設定は変更せず、終わると動画は元の位置に戻ります。動画は 5、6 分以上の長さが必要です。
+「所要時間」ページには「シークを比較」ボタンもあります。押すと、Biliweaver は現在の動画で 12 回ジャンプします。オン、オフ、オフ、オンの順（3 回繰り返し）に半分は高速化あり、半分はなしで、毎回まだ何も読み込まれていない場所へ移動し、それぞれのシーク時間と最初のバイトまでの時間の中央値、何倍速く（または遅く）なったか、高速化なしのときプレーヤー自身が使ったホストとその速度を表示します。高速化がオフのときは、プレーヤー自身のリクエストが使ったホストも「所要時間」レポートに記録します。高速化のオフはそのページの中だけの一時的なもので、設定は変更せず、終わると動画は元の位置に戻ります。動画は 5、6 分以上の長さが必要です。
 
 ## 工作原理 / How it works
 

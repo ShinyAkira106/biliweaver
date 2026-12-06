@@ -574,7 +574,7 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
       // The seek comparison runs in the engine and answers in the panel; the stub page has
       // no video to jump through.
       const compareNote = page.locator("#right .biliweaver-ctrl .tm-compare [data-tm=compare-note]");
-      assert.match(await compareNote.innerText(), /Jumps 8 times/);
+      assert.match(await compareNote.innerText(), /Jumps 12 times/);
       await page.locator("#right .biliweaver-ctrl .tm-run").click();
       try {
         await compareNote.filter({ hasText: /No video found/ }).waitFor({ timeout: 3000 });

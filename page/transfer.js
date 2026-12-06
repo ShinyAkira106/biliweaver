@@ -19,7 +19,14 @@
   const DEVICE_GB = Number(root.navigator?.deviceMemory) || 8;
   const CACHE_BUDGET = (DEVICE_GB <= 2 ? 48 : DEVICE_GB <= 4 ? 96 : 160) * MB;
   const SECOND_BUFFER_BUDGET = Math.max(CACHE_BUDGET, Math.min(512, DEVICE_GB * 64) * MB);
-  const budget = () => (bw.settings.secondaryBuffer ? SECOND_BUFFER_BUDGET : CACHE_BUDGET);
+  // Tests lower the memory limits to something a small file can fill.
+  const limits = { budget: 0, played: 0 };
+  const budget = () => limits.budget || (bw.settings.secondaryBuffer ? SECOND_BUFFER_BUDGET : CACHE_BUDGET);
+  // With "keep played data" on, pieces the video has already passed (more than PLAYED_GRACE
+  // seconds back) may stay beyond the budget, up to this much, so a drag back to something
+  // just watched needs no new download. What is ahead never has to make room for it.
+  const PLAYED_ALLOWANCE = (DEVICE_GB <= 2 ? 32 : DEVICE_GB <= 4 ? 64 : 128) * MB;
+  const PLAYED_GRACE = 10;
   // Video and audio are loaded ahead at the same time, so each may use this share.
   const FILE_SHARE = 0.4;
   const MAX_ATTEMPTS = 6;
@@ -32,7 +39,8 @@
   // Pieces loaded ahead are sized to take about this long on a usual host here: larger on
   // fast hosts (fewer requests), smaller on slow ones (less is lost when one breaks).
   const PREFETCH_PIECE_MS = 2000;
-  const MAX_PREFETCH_PIECE = 4 * MB;
+  // Capped at 2 MB: in the real reports, the largest prefetch pieces made the next request wait longest.
+  const MAX_PREFETCH_PIECE = 2 * MB;
   // Right after the video starts or seeks, prefetch loads only a short stretch, so the
   // player's own next requests are not stuck behind a whole buffer's worth of pieces; the
   // rest follows a few seconds later. Tests change these numbers.
@@ -90,16 +98,26 @@
   }
 
   // Over budget, pieces go oldest first, and the ones playback has already passed (more
-  // than ten seconds back) before any that are still ahead.
+  // than ten seconds back) before any that are still ahead. With "keep played data" on, up
+  // to PLAYED_ALLOWANCE of the passed pieces do not count against the budget.
   function evict() {
-    const limit = budget();
-    if (cachedBytes <= limit) return;
+    const budgetLimit = budget();
+    if (cachedBytes <= budgetLimit) return;
     const done = [];
+    let passedBytes = 0;
     for (const file of files.values()) {
       const played = playedBytes(file);
-      const behind = played === null ? -1 : played - 10 * bw.media.bytesPerSecond(file.key, file.total);
-      for (const entry of file.entries) if (entry.data && entry.waiters <= 0) done.push([file, entry, entry.end < behind ? 0 : 1]);
+      const behind = played === null ? -1 : played - PLAYED_GRACE * bw.media.bytesPerSecond(file.key, file.total);
+      for (const entry of file.entries) {
+        if (!entry.data || entry.waiters > 0) continue;
+        const passed = entry.end < behind;
+        if (passed) passedBytes += entry.data.byteLength;
+        done.push([file, entry, passed ? 0 : 1]);
+      }
     }
+    const kept = bw.settings.keepPlayed ? Math.min(limits.played || PLAYED_ALLOWANCE, passedBytes) : 0;
+    const limit = budgetLimit + kept;
+    if (cachedBytes <= limit) return;
     done.sort((a, b) => a[2] - b[2] || a[1].lastUse - b[1].lastUse);
     for (const [file, entry] of done) {
       if (cachedBytes <= limit * 0.8) break;
@@ -125,6 +143,7 @@
     let headerTimer = setTimeout(() => { abortReason = `no answer in ${Math.round(headerMs / 100) / 10} s`; controller.abort(); }, headerMs);
     let stallTimer = null;
     let data = null;
+    let firstByteMs = 0;
     let offset = 0;
     try {
       const response = await native.fetch(candidate.url, {
@@ -137,6 +156,7 @@
       });
       clearTimeout(headerTimer);
       headerTimer = null;
+      firstByteMs = native.now() - began;
       if (response.status === 416) throw new TransferError("range not satisfiable", { status: 416 });
       // A 403 for an address past its deadline says nothing about the host: the address is
       // stale, and bilibili's player will fetch a new one.
@@ -182,13 +202,16 @@
         stats.addBytes(value.byteLength);
       }
       if (offset !== length) throw new TransferError(`body ended after ${offset} of ${length} bytes`);
-      hosts.success(host, length, native.now() - began);
+      hosts.success(host, length, native.now() - began, firstByteMs);
       return data;
     } catch (error) {
       if (outerSignal?.aborted) throw util.abortError();
       const transfer = error instanceof TransferError ? error : new TransferError(controller.signal.aborted ? abortReason || "timed out" : String(error?.message || error));
       if (data && offset > 0 && !transfer.hard) transfer.partial = data.subarray(0, offset);
-      if (transfer.status !== 416 && !transfer.expired) hosts.failure(host, transfer.message, { hard: transfer.hard });
+      // The body broke off after bytes arrived, and no timer of ours stopped it: a dropped connection.
+      transfer.cut = Boolean(transfer.partial) && !abortReason;
+      transfer.host = host;
+      if (transfer.status !== 416 && !transfer.expired) hosts.failure(host, transfer.message, { hard: transfer.hard, cut: transfer.cut });
       throw transfer;
     } finally {
       if (headerTimer) clearTimeout(headerTimer);
@@ -224,7 +247,10 @@
       const release = await slots.acquire(ref, signal);
       if (waitMs === null) waitMs = native.now() - began;
       try {
-        let candidate = hosts.pick(candidates, tried, { explore: ref.priority === "low" && attempt === 0 });
+        let candidate = hosts.pick(candidates, tried, {
+          explore: ref.priority === "low" && attempt === 0,
+          bytes: ref.priority === "urgent" ? end - start + 1 : 0
+        });
         if (!candidate) {
           tried.clear();
           candidate = hosts.pick(candidates) || candidates[0];
@@ -245,6 +271,8 @@
         if (error?.partial?.byteLength) {
           head = head ? joinBytes(head, error.partial) : error.partial;
           stats.counters.resumedPieces += 1;
+          // A dropped connection leaves the host usable: the rest is asked of it again first.
+          if (error.cut && error.host && hosts.get(error.host).cooldownUntil <= Date.now()) tried.delete(error.host);
           bw.log("resume", file.key, start, "from", start + head.byteLength);
         }
         lastError = error;
@@ -301,7 +329,7 @@
       const delay = urgent ? Math.min(4000, expectedMs * 1.5 + 400) : Math.min(15000, expectedMs * 2.5 + 1200);
       timer = setTimeout(() => {
         if (settled) return;
-        const other = hosts.pick(candidates, new Set([...tried]));
+        const other = hosts.pick(candidates, new Set([...tried]), { bytes: urgent ? end - start + 1 : 0 });
         if (!other) return;
         const release = slots.tryAcquire(meta.ref?.priority);
         if (!release) return;
@@ -476,12 +504,15 @@
     const cached = findEntry(file, start);
     const startup = (file.lastEnd === undefined || start !== file.lastEnd + 1) && !cached?.done;
     const priority = startup ? "urgent" : "high";
+    // Whether any piece was still to be downloaded when it was taken on (the first piece of
+    // a file whose size is unknown is awaited before the rest is planned, and is no cache hit).
+    let downloaded = false;
     const adopt = (pieces) => {
       for (const piece of pieces) {
         piece.entry.waiters += 1;
         piece.entry.lastUse = Date.now();
         if (piece.entry.done) stats.counters.cacheHits += 1;
-        else slots.boost(piece.entry.ref, priority);
+        else { downloaded = true; slots.boost(piece.entry.ref, priority); }
         used.push(piece.entry);
       }
       return pieces;
@@ -523,7 +554,7 @@
       }, ramp.ms);
     }
     prefetchAfter(file, candidates, start, last, last - start + 1);
-    const fromCache = pieces.every((piece) => piece.entry.done);
+    const fromCache = !downloaded;
     // What the player is stalled on is only answered once its first piece is in: if that
     // piece cannot be had, the error comes before any answer, and the player's own request
     // goes out the ordinary way instead.
@@ -622,7 +653,9 @@
     _files: files,
     cacheSize: () => cachedBytes,
     cacheBudget: budget,
+    limits,
     prefetchWindow,
+    pieceSize,
     ramp,
     timeouts
   });

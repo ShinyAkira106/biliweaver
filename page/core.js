@@ -161,6 +161,12 @@
   // ---------------------------------------------------------------------------------
   const hosts = new Map();
   const isKnown = (entry) => entry.samples > 0 || entry.remembered;
+  // The usual time to the first byte across hosts; a host not yet measured is assumed to be this.
+  const typicalFirstByte = () => {
+    const known = [...hosts.values()].map((entry) => entry.firstByte).filter((value) => value > 0).sort((a, b) => a - b);
+    return known.length ? known[Math.floor(known.length / 2)] : 0;
+  };
+  const firstByteOf = (entry) => (entry.firstByte > 0 ? entry.firstByte : typicalFirstByte());
   // One prefetch pick in `every` may go to a host measured longer ago than `staleMs`.
   const EXPLORE = { every: 8, staleMs: 60 * 1000 };
   let exploreCount = 0;
@@ -182,7 +188,7 @@
     get(host) {
       let entry = hosts.get(host);
       if (!entry) {
-        entry = { host, speed: 0, samples: 0, remembered: false, measuredAt: 0, goodSpeed: 0, hardUntil: 0, inflight: 0, failures: 0, cooldownUntil: 0, bytes: 0, requests: 0, errors: 0, lastError: "" };
+        entry = { host, speed: 0, samples: 0, remembered: false, measuredAt: 0, goodSpeed: 0, hardUntil: 0, firstByte: 0, inflight: 0, failures: 0, cooldownUntil: 0, bytes: 0, requests: 0, errors: 0, lastError: "" };
         hosts.set(host, entry);
       }
       return entry;
@@ -190,8 +196,10 @@
     usable(host) {
       return bw.hosts.get(host).cooldownUntil <= Date.now();
     },
-    success(host, bytes, ms) {
+    success(host, bytes, ms, firstByteMs = 0) {
       const entry = bw.hosts.get(host);
+      // How soon this host starts answering (ms), averaged; urgent pieces weigh it most.
+      if (firstByteMs > 0) entry.firstByte = entry.firstByte > 0 ? entry.firstByte * 0.7 + firstByteMs * 0.3 : firstByteMs;
       const sample = bytes / Math.max(1, ms);
       // Short requests mostly measure latency; weigh them less.
       const weight = Math.min(1, bytes / (256 * 1024)) * 0.35 + 0.05;
@@ -207,15 +215,25 @@
       entry.samples += 1;
       entry.measuredAt = Date.now();
       entry.failures = 0;
+      entry.cuts = 0;
       entry.bytes += bytes;
       entry.requests += 1;
     },
-    failure(host, reason, { hard = false } = {}) {
+    // `cut`: the body broke off after bytes had arrived. From a host that has been serving
+    // well, that is a dropped connection, not a bad host: it is logged and its speed dips a
+    // little, but it is not cooled down, and the piece goes on from the byte reached. Three in
+    // a row, with no success between them, count as the host failing after all.
+    failure(host, reason, { hard = false, cut = false } = {}) {
       const entry = bw.hosts.get(host);
-      entry.failures += 1;
       entry.errors += 1;
       entry.lastError = String(reason || "error").slice(0, 120);
       bw.recordError("host", host, entry.lastError);
+      if (cut && !hard && entry.failures === 0 && entry.requests >= 3 && (entry.cuts || 0) < 2) {
+        entry.cuts = (entry.cuts || 0) + 1;
+        entry.speed *= 0.85;
+        return;
+      }
+      entry.failures += 1;
       const wait = hard ? 10 * 60 * 1000 : Math.min(5 * 60 * 1000, 3000 * 2 ** Math.min(entry.failures - 1, 7));
       entry.cooldownUntil = Date.now() + wait;
       if (hard) entry.hardUntil = entry.cooldownUntil;
@@ -228,7 +246,9 @@
     // (`explore`) now and then goes instead to a host whose speed is old news (only
     // remembered, or not measured for a minute), the player's own host first, so a host
     // that was slow once is not left out for good. What the player waits for never does.
-    pick(candidates, exclude = new Set(), { explore = false } = {}) {
+    // With `bytes` (an urgent piece), the host that would deliver those bytes soonest wins:
+    // time to the first byte plus the download, not the throughput alone.
+    pick(candidates, exclude = new Set(), { explore = false, bytes = 0 } = {}) {
       const now = Date.now();
       if (explore && (exploreCount = (exploreCount + 1) % EXPLORE.every) === 0) {
         const stale = candidates.filter((candidate) => {
@@ -249,7 +269,9 @@
         if (entry.cooldownUntil > now) continue;
         // An untried host is assumed a bit better than the median, so each gets tried once.
         const speed = isKnown(entry) ? entry.speed : median * 1.15 + 0.001;
-        const score = speed / (entry.inflight + 1) - (candidate.penalty || 0) * median;
+        const score = bytes > 0
+          ? -(firstByteOf(entry) + bytes / speed) * (entry.inflight + 1) - (candidate.penalty || 0) * 1000
+          : speed / (entry.inflight + 1) - (candidate.penalty || 0) * median;
         if (score > bestScore) {
           bestScore = score;
           best = candidate;
@@ -325,6 +347,7 @@
           requests: entry.requests,
           errors: entry.errors,
           cooling: entry.cooldownUntil > now,
+          firstByteMs: Math.round(entry.firstByte || 0),
           lastError: entry.lastError
         }));
     }
@@ -803,7 +826,7 @@
         settings: { enabled: s.enabled, threads: s.threads, autoThreads: s.autoThreads, chunkKB: s.chunkKB, prefetch: s.prefetch, bufferSeconds: s.bufferSeconds, secondaryBuffer: s.secondaryBuffer, cdn: s.cdn, avoidPcdn: s.avoidPcdn, audio: s.audio, liveRace: s.liveRace, preferHls: s.preferHls, rememberHosts: s.rememberHosts },
         summary: bw.timing.summary(),
         protection: bw.guard.snapshot(),
-        hosts: bw.hosts.snapshot().map(({ host, speedKBps, requests, errors, cooling, lastError }) => ({ host, speedKBps, requests, errors, cooling, lastError })),
+        hosts: bw.hosts.snapshot().map(({ host, speedKBps, requests, errors, cooling, firstByteMs, lastError }) => ({ host, speedKBps, requests, errors, cooling, firstByteMs, lastError })),
         // What went wrong lately: host names and short reasons only, never addresses.
         errors: bw.recentErrors(30).map((item) => ({ ...item, at: new Date(item.at).toISOString() })),
         counters: { ...counters },
