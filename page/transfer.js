@@ -130,7 +130,7 @@
   // start, the bytes that did arrive go with the error (`partial`), so the next attempt
   // only asks for the rest.
   // ---------------------------------------------------------------------------------
-  async function requestPiece(file, candidate, start, end, outerSignal, headerMs = timeouts.headerMs) {
+  async function requestPiece(file, candidate, start, end, outerSignal, headerMs = timeouts.headerMs, feed = null) {
     const controller = new AbortController();
     const abortFromOuter = () => controller.abort();
     outerSignal?.addEventListener("abort", abortFromOuter, { once: true });
@@ -194,10 +194,13 @@
         const { done, value } = await reader.read();
         if (done) break;
         if (offset + value.byteLength > length) {
+          // What this host sent before cannot be trusted either.
+          if (offset > 0) feed?.spoil();
           offset = 0;
           throw new TransferError("more bytes than asked for", { hard: true });
         }
         data.set(value, offset);
+        feed?.add(start + offset, data.subarray(offset, offset + value.byteLength));
         offset += value.byteLength;
         stats.addBytes(value.byteLength);
       }
@@ -231,7 +234,7 @@
   // A piece with retries on other hosts, and a duplicate on a second host when the first
   // one is much slower than expected (the slowest piece decides when the player gets data).
   // Bytes that arrived before a host broke off are kept, and the retry asks for the rest.
-  async function fetchPiece(file, candidates, start, end, ref, signal) {
+  async function fetchPiece(file, candidates, start, end, ref, signal, feed) {
     const tried = new Set();
     let lastError = null;
     let head = null;
@@ -240,7 +243,7 @@
     const began = native.now();
     const priority = ref.priority;
     let waitMs = null;
-    const meta = { hedged: false, backupWon: false, winner: "", ref };
+    const meta = { hedged: false, backupWon: false, winner: "", ref, feed };
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       // The engine stepped aside (network trouble, repeated errors): no more retries.
       if (attempt > 0 && bw.guard.paused()) break;
@@ -303,7 +306,7 @@
         signal?.addEventListener("abort", onAbort, { once: true });
         const racer = { controller };
         racers.push(racer);
-        requestPiece(file, choice, start, end, controller.signal, urgent ? timeouts.urgentHeaderMs : timeouts.headerMs).then(
+        requestPiece(file, choice, start, end, controller.signal, urgent ? timeouts.urgentHeaderMs : timeouts.headerMs, meta.feed).then(
           (data) => {
             if (!settled) Object.assign(meta, { winner: choice.host, backupWon: backup });
             finish(resolve, data);
@@ -343,6 +346,61 @@
   }
 
   // ---------------------------------------------------------------------------------
+  // The bytes of a piece that is still loading, from its first byte without a gap. Every
+  // copy of a piece (a backup, a retry that goes on where one broke off) asks for the same
+  // bytes of the same file, so each only adds what lies past what is already there, and
+  // nothing is given twice or out of place. `spoils` counts the times a host turned out to
+  // be sending wrong data: what was read before then must not be continued.
+  // ---------------------------------------------------------------------------------
+  function createFeed(start) {
+    let parts = [];
+    let waiting = [];
+    const wake = () => {
+      const list = waiting;
+      waiting = [];
+      for (const resolve of list) resolve();
+    };
+    const feed = {
+      length: 0,
+      spoils: 0,
+      add(position, bytes) {
+        const skip = start + feed.length - position;
+        if (skip < 0 || skip >= bytes.byteLength) return;
+        const fresh = bytes.subarray(skip);
+        parts.push(fresh);
+        feed.length += fresh.byteLength;
+        wake();
+      },
+      spoil() {
+        parts = [];
+        feed.length = 0;
+        feed.spoils += 1;
+        wake();
+      },
+      // A copy of bytes [from, to) of the piece, which must have arrived.
+      read(from, to) {
+        const out = new Uint8Array(to - from);
+        let at = 0;
+        for (const part of parts) {
+          const begin = Math.max(from, at);
+          const stop = Math.min(to, at + part.byteLength);
+          if (stop > begin) out.set(part.subarray(begin - at, stop - at), begin - from);
+          at += part.byteLength;
+          if (at >= to) break;
+        }
+        return out;
+      },
+      changed: () => new Promise((resolve) => waiting.push(resolve)),
+      // The finished piece is held by the cache from here on.
+      end() {
+        parts = [];
+        wake();
+      }
+    };
+    return feed;
+  }
+
+  // ---------------------------------------------------------------------------------
   // Cache entries: a piece of one file, loading or loaded.
   // ---------------------------------------------------------------------------------
   function createEntry(file, candidates, start, end, priority) {
@@ -354,10 +412,12 @@
     }
     const controller = new AbortController();
     const ref = { priority };
-    const entry = { start, end, data: null, done: false, failed: false, waiters: 0, lastUse: Date.now(), controller, ref, promise: null };
-    entry.promise = fetchPiece(file, candidates, start, end, ref, controller.signal).then(
+    const feed = createFeed(start);
+    const entry = { start, end, data: null, done: false, failed: false, waiters: 0, lastUse: Date.now(), controller, ref, feed, promise: null };
+    entry.promise = fetchPiece(file, candidates, start, end, ref, controller.signal, feed).then(
       (data) => {
         entry.done = true;
+        feed.end();
         // The file may be shorter than this piece claimed; keep what really exists.
         entry.end = start + data.byteLength - 1;
         if (files.get(file.key) === file && file.entries.includes(entry)) {
@@ -477,7 +537,9 @@
   // ---------------------------------------------------------------------------------
   // The public call.
   // ---------------------------------------------------------------------------------
-  async function fetchRange({ key, candidates, start, end = null, signal = null }) {
+  // With `progressive`, a request the player is stalled on is answered as soon as the first
+  // byte of its first piece is in, and that piece is passed on as it arrives.
+  async function fetchRange({ key, candidates, start, end = null, signal = null, progressive = false }) {
     if (!candidates?.length) throw new TransferError("no candidates");
     const began = native.now();
     const file = fileState(key);
@@ -504,6 +566,17 @@
     const cached = findEntry(file, start);
     const startup = (file.lastEnd === undefined || start !== file.lastEnd + 1) && !cached?.done;
     const priority = startup ? "urgent" : "high";
+    const streaming = progressive && priority === "urgent";
+    // Rejects when the player gives up, also while another request keeps the piece loading.
+    const aborted = new Promise((_resolve, reject) => {
+      if (streaming) signal?.addEventListener("abort", () => reject(util.abortError()), { once: true });
+    });
+    aborted.catch(() => {});
+    // Waits until the piece has bytes past `offset` (counted from its start) or is finished;
+    // throws when it cannot be had.
+    const arrival = async (entry, offset) => {
+      while (!entry.done && entry.feed.length <= offset) await Promise.race([entry.feed.changed(), entry.promise, aborted]);
+    };
     // Whether any piece was still to be downloaded when it was taken on (the first piece of
     // a file whose size is unknown is awaited before the rest is planned, and is no cache hit).
     let downloaded = false;
@@ -525,7 +598,8 @@
       const probeEnd = end === null ? start + probe - 1 : Math.min(end, start + probe - 1);
       const first = adopt(plan(file, candidates, start, probeEnd, priority));
       try {
-        await Promise.all(first.map((piece) => piece.entry.promise));
+        if (streaming) await arrival(first[0].entry, first[0].from);
+        else await Promise.all(first.map((piece) => piece.entry.promise));
         if (file.total === null) throw new TransferError("server did not report the file size");
       } catch (error) {
         releaseAll(false);
@@ -538,7 +612,9 @@
       throw new TransferError("range not satisfiable", { status: 416 });
     }
     const last = Math.min(end === null ? file.total - 1 : end, file.total - 1);
-    const covered = pieces.reduce((sum, piece) => sum + Math.min(piece.length, piece.entry.end - piece.entry.start + 1 - piece.from), 0);
+    // A first piece still loading may reach past the file end it has just learned.
+    for (const piece of pieces) piece.length = Math.min(piece.length, Math.min(piece.entry.end, last) - piece.entry.start + 1 - piece.from);
+    const covered = pieces.reduce((sum, piece) => sum + piece.length, 0);
     if (start + covered <= last) pieces = pieces.concat(adopt(plan(file, candidates, start + covered, last, priority)));
     file.lastEnd = last;
     file.lastStart = start;
@@ -558,9 +634,12 @@
     // What the player is stalled on is only answered once its first piece is in: if that
     // piece cannot be had, the error comes before any answer, and the player's own request
     // goes out the ordinary way instead.
+    // Passed on as it arrives, it needs only its first byte for that.
+    const live = streaming && pieces.length && !pieces[0].entry.done ? pieces[0] : null;
     if (priority === "urgent" && pieces.length && !pieces[0].entry.done) {
       try {
-        await pieces[0].entry.promise;
+        if (live) await arrival(live.entry, live.from);
+        else await pieces[0].entry.promise;
       } catch (error) {
         releaseAll(true);
         throw error;
@@ -584,6 +663,22 @@
       return data.subarray(piece.from, piece.from + piece.length);
     };
 
+    // How much of the live piece the player has been given.
+    let sent = 0;
+    let spoils = 0;
+    const flow = async (piece) => {
+      const { entry } = piece;
+      await arrival(entry, piece.from + sent);
+      if (sent === 0) spoils = entry.feed.spoils;
+      else if (entry.feed.spoils !== spoils) throw new TransferError("a host sent wrong data");
+      const stop = piece.from + piece.length;
+      const part = entry.done
+        ? (await entry.promise).subarray(piece.from + sent, stop)
+        : entry.feed.read(piece.from + sent, Math.min(stop, entry.feed.length));
+      sent += part.byteLength;
+      return part;
+    };
+
     let index = 0;
     const stream = () => new ReadableStream({
       async pull(controller) {
@@ -594,13 +689,16 @@
             controller.close();
             return;
           }
-          const part = await slice(pieces[index]);
+          const piece = pieces[index];
+          const part = piece === live ? await flow(piece) : await slice(piece);
           if (firstByteMs === null) firstByteMs = native.now() - began;
-          index += 1;
+          if (piece !== live || sent >= piece.length) index += 1;
           stats.counters.acceleratedBytes += part.byteLength;
           controller.enqueue(part);
         } catch (error) {
           cleanup();
+          // The player already has the answer's start, so it sees this as a broken download.
+          if (live && error?.name !== "AbortError") bw.recordError("stream", error?.host || "", error?.message || String(error));
           controller.error(error);
         }
       },

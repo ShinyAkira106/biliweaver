@@ -184,7 +184,10 @@
         candidates: candidatesFor(request.url),
         start: range.start,
         end: range.end,
-        signal: request.signal
+        signal: request.signal,
+        // An XHR hands over its arraybuffer only when complete, so only fetch gains from
+        // getting bytes early; XHR keeps the whole first piece before any answer.
+        progressive: request.kind === "fetch"
       });
       const length = result.end - result.start + 1;
       const headers = {

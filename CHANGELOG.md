@@ -4,6 +4,20 @@
 
 Full notes for every version (Chinese, English and Japanese) are on the [Releases](https://github.com/ShinyAkira106/biliweaver/releases) page; this file is the short summary.
 
+## 1.9.7 (2026-12-07)
+
+**慢线路不再接播放器正在等的分片**：某条线路比最快的线路慢 4 倍以上时，播放器在等的分片（包括备份请求）不再交给它，只由提前下载偶尔试探，变快后自动回来。两条线路都要有至少 3 次、3 分钟内的测量才会下结论；没有别的线路可用时照常使用它。开发者报告的主机列表里新增 `slow`。
+
+**Slow hosts no longer get what the player waits for**: a host 4 times slower than the fastest one is left out of the pieces the player is waiting for, backup copies included; prefetch now and then probes it, and it comes back once it is fast again. Both hosts need at least 3 measurements from the last 3 minutes, and a slow host is still used when there is no other. The developer report's host list gains `slow`.
+
+**提前连接**：页面一开始就按线路记忆给最快的 3 台主机建立连接。扩展关闭或“记住线路”关闭时不做。
+
+**Early connections**: a page now connects to the 3 fastest remembered hosts as it starts. Not when the extension or "Remember hosts" is off.
+
+**首个分片边下边给（仅 fetch）**：用 fetch 请求时，拖动或起播后的第一个分片收到多少就交给播放器多少。哔哩哔哩的视频播放器目前用 XHR 请求，XHR 的数据要整段到齐才能交付，所以它的行为和速度都没有变化。
+
+**The first piece as it arrives (fetch only)**: for a fetch request, the first piece after a start or seek is passed on as its bytes arrive. bilibili's video player currently uses XHR, which can only hand over the whole answer at once, so nothing changes for it.
+
 ## 1.9.6 (2026-12-06)
 
 **连接中途被切断不再惩罚线路**：真实测试里 akamaized 偶尔在传到一半时断开（`body ended after …`，1 到 4 次，占请求不到 1%），引擎会从已收到的字节接着下，但这条最快的线路会被冷却 3 秒、速度减半，剩下的部分还被交给别的线路。现在，对一直表现良好的线路，传输中途的一次断开只记录、速度小幅下降 15%，不冷却，剩下的部分先问同一条线路；连续三次没有成功就按失败处理。

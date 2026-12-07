@@ -145,6 +145,18 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     assert.ok(answer.events.includes("rs4") && answer.events.includes("progress"), answer.events.join(","));
   });
 
+  await check("a new page connects early to the fastest remembered hosts", async () => {
+    const other = await context.newPage();
+    await other.goto("https://www.bilibili.com/video/BV1test/");
+    await other.evaluate(() => localStorage.setItem("biliweaver:hosts", JSON.stringify({ "fast.example.invalid": { at: Date.now(), speed: 900, coolUntil: 0 } })));
+    // At document_start there is no head yet, so this also covers that case in Chromium.
+    await other.reload();
+    const links = await other.evaluate(() => [...document.querySelectorAll('link[rel="preconnect"]')].map((link) => [link.href, link.crossOrigin]));
+    assert.deepEqual(links, [["https://fast.example.invalid/", "anonymous"]]);
+    await other.evaluate(() => localStorage.removeItem("biliweaver:hosts"));
+    await other.close();
+  });
+
   await check("ordinary requests are left alone", async () => {
     const text = await page.evaluate(async () => (await fetch("/x/other")).text());
     assert.ok(text.includes("<h1>video</h1>"));

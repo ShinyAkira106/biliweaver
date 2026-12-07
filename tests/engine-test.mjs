@@ -54,7 +54,8 @@ async function fakeFetch(input, init = {}) {
     start = Number(match[1]);
     end = Math.min(size - 1, match[2] ? Number(match[2]) : size - 1);
   }
-  const body = fileBytes.slice(start, end + 1);
+  // extra: the server sends that many bytes more than the range it announced.
+  const body = fileBytes.slice(start, end + 1 + (behaviour.extra ?? 0));
   const bps = behaviour.bps ?? 200 * 1024 * 1024;
   // cutAfter: the connection breaks once that many bytes are sent (cuts: how many times).
   const cut = behaviour.cutAfter && (behaviour.cuts ?? Infinity) > 0;
@@ -1404,6 +1405,229 @@ test("a comparison jump onto data the player already held is left out", async ()
   const allWarm = bw.compare.summarize([{ mode: "on", ms: 5, warm: true }, { mode: "off", ms: 5, warm: true }]);
   assert.equal(allWarm.ok, false);
   assert.equal(allWarm.reason, "warm");
+});
+
+const COS = "upos-sz-mirrorcos.bilivideo.com";
+const ALI = "upos-sz-mirrorali.bilivideo.com";
+const HW = "upos-sz-mirrorhw.bilivideo.com";
+const measure = (host, kBps, times = 3) => { for (let i = 0; i < times; i += 1) bw.hosts.success(host, 1024 * 1024, 1024 / kBps * 1000); };
+
+test("a host several times slower than the fastest gets nothing the player waits for", async () => {
+  await fresh();
+  setSettings({});
+  const candidates = [{ host: COS }, { host: ALI }];
+  measure(COS, 4000);
+  measure(ALI, 400);
+  // The fast host is busy: speed alone, shared among its requests, would hand over to ali.
+  bw.hosts.get(COS).inflight = 20;
+  assert.equal(bw.hosts.pick(candidates).host, COS);
+  assert.equal(bw.hosts.pick(candidates, new Set(), { bytes: 131072 }).host, COS);
+  assert.equal(bw.hosts.snapshot().find((item) => item.host === ALI).slow, true);
+  // Nothing else left (cos already asked, or cooling down): the slow one still serves.
+  assert.equal(bw.hosts.pick(candidates, new Set([COS])).host, ALI);
+  bw.hosts.get(COS).cooldownUntil = Date.now() + 60000;
+  assert.equal(bw.hosts.pick(candidates).host, ALI);
+  bw.hosts.get(COS).cooldownUntil = 0;
+  // A last resort address does not stand in for the slow host.
+  assert.equal(bw.hosts.pick([...candidates, { host: "peer.example.com", penalty: 4 }], new Set([COS])).host, ALI);
+  // A backup copy goes to a host that is not slow when there is one.
+  measure(HW, 2000);
+  bw.hosts.get(HW).inflight = 20;
+  assert.equal(bw.hosts.pick([...candidates, { host: HW }], new Set([COS])).host, HW);
+  // Prefetch probes it once its measurement is a minute old, and a good result brings it back.
+  bw.hosts.get(ALI).measuredAt = Date.now() - 61000;
+  const probe = Array.from({ length: 8 }, () => bw.hosts.pick(candidates, new Set(), { explore: true })).find((item) => item.explored);
+  assert.equal(probe?.host, ALI);
+  bw.hosts.success(ALI, 1024 * 1024, 200);
+  assert.equal(bw.hosts.pick(candidates).host, ALI, "fast again, and idle");
+  bw.hosts.reset();
+});
+
+test("too few samples or an old measurement never mark a host as slow", async () => {
+  await fresh();
+  setSettings({});
+  const candidates = [{ host: COS }, { host: ALI }];
+  const choosesAli = () => { bw.hosts.get(COS).inflight = 20; return bw.hosts.pick(candidates).host === ALI; };
+  measure(COS, 4000);
+  measure(ALI, 400, 2);
+  assert.ok(choosesAli(), "two samples are not enough");
+  bw.hosts.reset();
+  measure(COS, 4000, 2);
+  measure(ALI, 400);
+  assert.ok(choosesAli(), "nor two of the host compared with");
+  bw.hosts.reset();
+  measure(COS, 4000);
+  measure(ALI, 400);
+  bw.hosts.get(ALI).measuredAt = Date.now() - bw.hosts.slow.staleMs - 1000;
+  assert.ok(choosesAli(), "an old measurement has expired");
+  bw.hosts.reset();
+  measure(COS, 1200);
+  measure(ALI, 400);
+  assert.ok(choosesAli(), "three times slower is not several times");
+  bw.hosts.reset();
+});
+
+test("through the downloader, a slow host is asked for nothing at urgent or high priority", async () => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn({ [COS]: {}, [ALI]: {} });
+  setSettings({ prefetch: false, cdn: "original", threads: 16 });
+  bw.vod.scan(playurlAnswer);
+  measure(COS, 4000);
+  measure(ALI, 40);
+  bw.hosts.failure("cn-backup-01.bilivideo.com", "test");
+  same(await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-4194303" } })), 0, 4194303);
+  same(await bytesOf(await pageFetch(mediaUrl, { headers: { Range: "bytes=4194304-6291455" } })), 4194304, 6291455);
+  assert.deepEqual(requests.filter((item) => item.host !== COS), []);
+  setSettings({});
+});
+
+// The core in a page of its own, as at document_start, to watch what it adds to the page.
+function loadCore(saved, settings, { head = true } = {}) {
+  const added = [];
+  const parent = { appendChild: (node) => added.push(node) };
+  const page = new EventTarget();
+  page.createElement = (tag) => ({ tag });
+  if (head) page.head = parent;
+  page.documentElement = head ? { appendChild: () => assert.fail("the head was there") } : parent;
+  const store = new Map([["biliweaver:hosts", JSON.stringify(saved)], ["biliweaver:settings", JSON.stringify(settings)]]);
+  const world = vm.createContext({
+    console, URL, Headers, Response, Event, CustomEvent, EventTarget, DOMException, performance,
+    setTimeout: () => 0, clearTimeout, setInterval: () => 0,
+    fetch: async () => new Response(""), XMLHttpRequest: FakeXHR, document: page,
+    localStorage: { getItem: (key) => store.get(key) ?? null, setItem: () => {} }
+  });
+  world.globalThis = world;
+  for (const file of ["shared/settings.js", "page/core.js"]) vm.runInContext(readFileSync(join(root, file), "utf8"), world, { filename: file });
+  return added;
+}
+
+test("a new page connects early to the fastest remembered hosts", async () => {
+  const now = Date.now();
+  const saved = {
+    "a.example.com": { at: now, speed: 100 },
+    "b.example.com": { at: now, speed: 4000 },
+    "c.example.com": { at: now, speed: 500 },
+    "d.example.com": { at: now, speed: 900 },
+    "cooling.example.com": { at: now, speed: 9000, coolUntil: now + 60000 },
+    "old.example.com": { at: now - 7 * 60 * 60 * 1000, speed: 9000 },
+    "x.mcdn.bilivideo.cn": { at: now, speed: 9000 }
+  };
+  const added = loadCore(saved, {});
+  await sleep(10);
+  assert.deepEqual(added.map((link) => [link.tag, link.rel, link.crossOrigin, link.href]),
+    ["b", "d", "c"].map((name) => ["link", "preconnect", "anonymous", `https://${name}.example.com`]));
+  const early = loadCore(saved, {}, { head: false });
+  await sleep(10);
+  assert.equal(early.length, 3, "without a head yet, the root element takes them");
+  for (const settings of [{ enabled: false }, { rememberHosts: false }]) {
+    const none = loadCore(saved, settings);
+    await sleep(10);
+    assert.equal(none.length, 0, JSON.stringify(settings));
+  }
+});
+
+// Reads a response chunk by chunk, noting when the first one came.
+async function readChunks(response) {
+  const began = Date.now();
+  const reader = response.body.getReader();
+  const chunks = [];
+  let firstMs = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (firstMs === null) firstMs = Date.now() - began;
+    chunks.push(value);
+  }
+  const all = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+  let at = 0;
+  for (const chunk of chunks) { all.set(chunk, at); at += chunk.length; }
+  return { chunks, all, firstMs };
+}
+const exactly = (actual, start, end) => assert.ok(Buffer.from(actual).equals(Buffer.from(fileBytes.subarray(start, end + 1))), `every byte of ${start}-${end}, once and in order (got ${actual.length})`);
+const alone = async (map, settings = {}) => {
+  await fresh();
+  bw.guard.reset();
+  resetCdn(map);
+  setSettings({ prefetch: false, cdn: "original", threads: 1, chunkKB: 512, ...settings });
+  bw.vod.scan(playurlAnswer);
+  // cos is the one asked first; ali is the other, measured too little to count as slow.
+  measure(COS, 20000);
+  measure(ALI, 10000, 1);
+  bw.hosts.failure("cn-backup-01.bilivideo.com", "test");
+};
+
+test("the first piece the player waits for is passed on as it arrives", async () => {
+  // 128 KB at 256 KB/s: half a second, in two parts.
+  await alone({ [COS]: { bps: 256 * 1024 } });
+  const began = Date.now();
+  const response = await pageFetch(mediaUrl, { headers: { Range: "bytes=0-131071" } });
+  const answered = Date.now() - began;
+  assert.ok(answered < 420, `answered at the first bytes, not after the piece: ${answered} ms`);
+  assert.equal(response.headers.get("content-range"), `bytes 0-131071/${FILE_SIZE}`);
+  const { chunks, all } = await readChunks(response);
+  assert.ok(chunks.length >= 2, `in parts: ${chunks.length}`);
+  exactly(all, 0, 131071);
+  // The cache has the whole piece.
+  const before = requests.length;
+  exactly((await readChunks(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-131071" } }))).all, 0, 131071);
+  assert.equal(requests.length, before);
+});
+
+test("without progressive (an XHR), the answer waits for the whole first piece", async () => {
+  await alone({ [COS]: { bps: 256 * 1024 } });
+  const began = Date.now();
+  const result = await bw.transfer.fetchRange({ key: bw.util.fileKey(mediaUrl), candidates: [{ url: mediaUrl, host: COS }], start: 0, end: 131071 });
+  assert.ok(Date.now() - began >= 450);
+  exactly(await result.body(), 0, 131071);
+});
+
+test("a first piece that breaks off midway goes on without repeating a byte", async () => {
+  await alone({ [COS]: { cutAfter: 64 * 1024, bps: 1024 * 1024 }, [ALI]: { bps: 1024 * 1024 } });
+  const resumed = bw.stats.counters.resumedPieces;
+  exactly((await readChunks(await pageFetch(mediaUrl, { headers: { Range: "bytes=0-524287" } }))).all, 0, 524287);
+  assert.equal(requests[0].host, COS);
+  assert.ok(bw.stats.counters.resumedPieces > resumed);
+});
+
+test("a backup copy of a first piece already being passed on adds only what is missing", async () => {
+  // cos starts, then stands still for longer than the backup waits.
+  await alone({ [COS]: { bps: 20 * 1024 }, [ALI]: {} }, { threads: 2 });
+  const response = await pageFetch(mediaUrl, { headers: { Range: "bytes=0-131071" } });
+  exactly((await readChunks(response)).all, 0, 131071);
+  assert.deepEqual(requests.map((item) => item.host), [COS, ALI], "cos first, then the backup");
+});
+
+test("with no data at all, the player's own request still goes out", async () => {
+  await alone({ [COS]: { status: 500 }, [ALI]: { status: 500 } });
+  const fallbacks = bw.stats.counters.fallbacks;
+  const response = await pageFetch(mediaUrl, { headers: { Range: "bytes=0-131071" } });
+  assert.equal(response.status, 500, "the host's own answer, not one of ours");
+  assert.equal(bw.stats.counters.fallbacks, fallbacks + 1);
+  bw.guard.reset();
+});
+
+test("giving up while the first piece is arriving stops it", async () => {
+  await alone({ [COS]: { bps: 128 * 1024 } });
+  const controller = new AbortController();
+  const response = await pageFetch(mediaUrl, { headers: { Range: "bytes=0-524287" }, signal: controller.signal });
+  const reader = response.body.getReader();
+  await reader.read();
+  controller.abort();
+  await assert.rejects(async () => { for (;;) if ((await reader.read()).done) return; }, { name: "AbortError" });
+  for (let i = 0; i < 40 && bw.slots.inUse + bw.slots.queued; i += 1) await sleep(25);
+  assert.equal(bw.slots.inUse + bw.slots.queued, 0);
+});
+
+test("a host that sends too much after bytes were passed on breaks that download off", async () => {
+  await alone({ [COS]: { extra: 64 * 1024, bps: 1024 * 1024 }, [ALI]: {} });
+  const response = await pageFetch(mediaUrl, { headers: { Range: "bytes=0-99999" } });
+  // The second chunk overflows the range: the read fails instead of going on with other data.
+  await assert.rejects(readChunks(response), /wrong data/);
+  assert.equal(requests[0].host, COS);
+  assert.ok(bw.recentErrors().some((item) => item.kind === "stream"));
+  bw.guard.reset();
+  setSettings({});
 });
 
 let failed = 0;

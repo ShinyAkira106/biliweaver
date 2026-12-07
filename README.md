@@ -80,11 +80,11 @@ If something goes wrong, use "Export diagnostics" under Import and export in the
 
 ## 它做什么，不做什么 / What it does and does not do / できること、できないこと
 
-点播和番剧里，每段请求被拆成分片，同时发给当前最快的几个 CDN 主机，核对 `Content-Range` 后按顺序拼回，并提前下载后面的内容。直播间会给 CDN 主机测速排序，提前下载 HLS 分片。任何一步出错，请求都会原样交回浏览器，最差也只是回到不加速的状态。连续出错或遇到限流时会自动暂停或降低线程。Biliweaver 只在本地工作，不上传数据，只在本页的本地存储里记下主机名、速度和冷却时间。
+点播和番剧里，每段请求被拆成分片，同时发给当前最快的几个 CDN 主机，核对 `Content-Range` 后按顺序拼回，并提前下载后面的内容。明显慢的线路不接播放器正在等的分片，页面打开时会提前连接上次最快的几台主机。直播间会给 CDN 主机测速排序，提前下载 HLS 分片。任何一步出错，请求都会原样交回浏览器，最差也只是回到不加速的状态。连续出错或遇到限流时会自动暂停或降低线程。Biliweaver 只在本地工作，不上传数据，只在本页的本地存储里记下主机名、速度和冷却时间。
 
-For videos and bangumi, each request is cut into pieces, sent at once to the fastest CDN hosts, checked against `Content-Range`, stitched back in order, and the content after it is loaded ahead. In live rooms the hosts are ranked by speed and HLS segments are prefetched. If anything goes wrong the request goes back to the browser untouched, so the worst case is ordinary playback. Repeated errors or rate limiting pause acceleration or lower the threads automatically. Everything runs locally and nothing is uploaded; only host names, speeds and cooldown times are kept in the site's own local storage.
+For videos and bangumi, each request is cut into pieces, sent at once to the fastest CDN hosts, checked against `Content-Range`, stitched back in order, and the content after it is loaded ahead. A host far slower than the rest gets nothing the player is waiting for, and a new page connects early to the hosts that were fastest. In live rooms the hosts are ranked by speed and HLS segments are prefetched. If anything goes wrong the request goes back to the browser untouched, so the worst case is ordinary playback. Repeated errors or rate limiting pause acceleration or lower the threads automatically. Everything runs locally and nothing is uploaded; only host names, speeds and cooldown times are kept in the site's own local storage.
 
-点播と番組では、各リクエストを分割して最も速い CDN ホストへ同時に送り、`Content-Range` を確認して順番どおりに組み立て、先の部分も先読みします。ライブではホストを速度順に並べ、HLS セグメントを先読みします。途中で問題があればリクエストはそのままブラウザに返るので、最悪でも通常の再生です。エラーが続いたり制限を受けたりすると、自動で一時停止やスレッド削減を行います。処理はすべてローカルで、データは送信しません。保存するのはホスト名、速度、クールダウン時刻だけです。
+点播と番組では、各リクエストを分割して最も速い CDN ホストへ同時に送り、`Content-Range` を確認して順番どおりに組み立て、先の部分も先読みします。極端に遅いホストには再生が待っている部分を任せず、ページを開くと前回速かったホストへ先に接続します。ライブではホストを速度順に並べ、HLS セグメントを先読みします。途中で問題があればリクエストはそのままブラウザに返るので、最悪でも通常の再生です。エラーが続いたり制限を受けたりすると、自動で一時停止やスレッド削減を行います。処理はすべてローカルで、データは送信しません。保存するのはホスト名、速度、クールダウン時刻だけです。
 
 ## 已知限制 / Known limits / 既知の制限
 

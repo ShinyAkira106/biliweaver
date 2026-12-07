@@ -170,6 +170,14 @@
   // One prefetch pick in `every` may go to a host measured longer ago than `staleMs`.
   const EXPLORE = { every: 8, staleMs: 60 * 1000 };
   let exploreCount = 0;
+  // A host is slow when it is `ratio` times slower than the fastest one. Both need `samples`
+  // downloads and a measurement newer than `staleMs`, so a first impression or old news
+  // decides nothing. A speed only remembered from an earlier page never does either.
+  const SLOW = { ratio: 4, samples: 3, staleMs: 3 * 60 * 1000 };
+  const judged = (entry, now) => entry.samples >= SLOW.samples && now - entry.measuredAt <= SLOW.staleMs;
+  // The speed to compare with: the fastest well measured host that is not cooling down.
+  const fastestOf = (entries, now) => entries.reduce((best, entry) => (judged(entry, now) && entry.cooldownUntil <= now ? Math.max(best, entry.speed) : best), 0);
+  const isSlow = (entry, fastest, now) => judged(entry, now) && entry.speed * SLOW.ratio < fastest;
   // What was measured on earlier pages of this site (the last 6 hours), so a new video
   // starts on the hosts that were fast and leaves alone the ones still cooling down.
   // Only host names, speeds and cooldown ends are stored, in this site's localStorage.
@@ -246,6 +254,8 @@
     // (`explore`) now and then goes instead to a host whose speed is old news (only
     // remembered, or not measured for a minute), the player's own host first, so a host
     // that was slow once is not left out for good. What the player waits for never does.
+    // Hosts that are slow (see SLOW) get nothing else, backup copies included, unless no
+    // other candidate is available.
     // With `bytes` (an urgent piece), the host that would deliver those bytes soonest wins:
     // time to the first byte plus the download, not the throughput alone.
     pick(candidates, exclude = new Set(), { explore = false, bytes = 0 } = {}) {
@@ -263,10 +273,12 @@
       const median = known.length ? known[Math.floor(known.length / 2)] : 1;
       let best = null;
       let bestScore = -Infinity;
-      for (const candidate of candidates) {
-        if (exclude.has(candidate.host)) continue;
+      const fastest = fastestOf(candidates.map((candidate) => bw.hosts.get(candidate.host)), now);
+      const available = candidates.filter((candidate) => !exclude.has(candidate.host) && bw.hosts.get(candidate.host).cooldownUntil <= now);
+      const quick = available.filter((candidate) => !isSlow(bw.hosts.get(candidate.host), fastest, now));
+      // A last resort address (a heavy penalty, such as a peer CDN one) does not count as another.
+      for (const candidate of quick.some((item) => !(item.penalty >= 1)) ? quick : available) {
         const entry = bw.hosts.get(candidate.host);
-        if (entry.cooldownUntil > now) continue;
         // An untried host is assumed a bit better than the median, so each gets tried once.
         const speed = isKnown(entry) ? entry.speed : median * 1.15 + 0.001;
         const score = bytes > 0
@@ -291,6 +303,17 @@
       exploreCount = 0;
     },
     explore: EXPLORE,
+    slow: SLOW,
+    // The fastest hosts remembered from earlier pages, leaving out peer CDN ones and those
+    // still cooling down.
+    fastestRemembered(count, now = Date.now()) {
+      return Object.entries(readMemory())
+        .filter(([host, saved]) => saved && now - Number(saved.at) <= MEMORY_MS && Number(saved.speed) > 0 && !(Number(saved.coolUntil) > now) &&
+          /^[a-z\d.-]+$/i.test(host) && !util.isPcdn(`https://${host}/`))
+        .sort((a, b) => b[1].speed - a[1].speed)
+        .slice(0, count)
+        .map(([host]) => host);
+    },
     // Load what earlier pages measured (when the switch is on). Hosts measured on this
     // page already keep their own numbers.
     recall(now = Date.now()) {
@@ -335,6 +358,7 @@
     },
     snapshot() {
       const now = Date.now();
+      const fastest = fastestOf([...hosts.values()], now);
       return [...hosts.values()]
         .filter((entry) => entry.requests || entry.errors || entry.inflight)
         .sort((a, b) => b.bytes - a.bytes)
@@ -347,6 +371,7 @@
           requests: entry.requests,
           errors: entry.errors,
           cooling: entry.cooldownUntil > now,
+          slow: isSlow(entry, fastest, now),
           firstByteMs: Math.round(entry.firstByte || 0),
           lastError: entry.lastError
         }));
@@ -826,7 +851,7 @@
         settings: { enabled: s.enabled, threads: s.threads, autoThreads: s.autoThreads, chunkKB: s.chunkKB, prefetch: s.prefetch, bufferSeconds: s.bufferSeconds, secondaryBuffer: s.secondaryBuffer, cdn: s.cdn, avoidPcdn: s.avoidPcdn, audio: s.audio, liveRace: s.liveRace, preferHls: s.preferHls, rememberHosts: s.rememberHosts },
         summary: bw.timing.summary(),
         protection: bw.guard.snapshot(),
-        hosts: bw.hosts.snapshot().map(({ host, speedKBps, requests, errors, cooling, firstByteMs, lastError }) => ({ host, speedKBps, requests, errors, cooling, firstByteMs, lastError })),
+        hosts: bw.hosts.snapshot().map(({ host, speedKBps, requests, errors, cooling, slow, firstByteMs, lastError }) => ({ host, speedKBps, requests, errors, cooling, slow, firstByteMs, lastError })),
         // What went wrong lately: host names and short reasons only, never addresses.
         errors: bw.recentErrors(30).map((item) => ({ ...item, at: new Date(item.at).toISOString() })),
         counters: { ...counters },
@@ -852,6 +877,26 @@
   // Host memory: read once the settings are known, written every 10 seconds and when the
   // page goes away.
   bw.ready.then(() => bw.hosts.recall());
+
+  // Connect early to the hosts that were fastest, so the first video request does not wait
+  // for DNS and TLS. The engine asks for video without cookies, which uses the browser's
+  // anonymous connections: hence crossorigin. The head may not exist yet this early.
+  const PRECONNECT_HOSTS = 3;
+  function preconnect() {
+    if (!bw.settings.enabled || !bw.settings.rememberHosts) return;
+    const parent = root.document?.head || root.document?.documentElement;
+    if (!parent) return;
+    for (const host of bw.hosts.fastestRemembered(PRECONNECT_HOSTS)) {
+      try {
+        const link = root.document.createElement("link");
+        link.rel = "preconnect";
+        link.crossOrigin = "anonymous";
+        link.href = `https://${host}`;
+        parent.appendChild(link);
+      } catch (_error) {}
+    }
+  }
+  bw.ready.then(preconnect);
   let rememberTick = 0;
   root.addEventListener?.("pagehide", () => bw.hosts.remember());
 
