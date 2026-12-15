@@ -283,6 +283,15 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     assert.equal(stored.threads, 32);
     assert.equal(stored.cdn, "mainland");
     assert.equal(await panel.locator(".segments[data-key=threads] button[data-value='32']").getAttribute("aria-pressed"), "true");
+    await panel.locator(".segments[data-key=threads] button[data-value=auto]").click();
+    await page.waitForFunction(() => window.__biliweaver.settings.threadsAuto === true, null, { timeout: 3000 });
+    assert.equal(await panel.locator(".segments[data-key=threads] button[data-value=auto]").getAttribute("aria-pressed"), "true");
+    assert.equal(await panel.locator(".segments[data-key=threads] button[data-value='32']").getAttribute("aria-pressed"), "false");
+    const autoStored = await worker.evaluate(() => chrome.storage.sync.get(["threads", "threadsAuto"]));
+    assert.equal(autoStored.threadsAuto, true);
+    assert.equal(autoStored.threads, 32, "the last fixed number is kept");
+    await panel.locator(".segments[data-key=threads] button[data-value='32']").click();
+    await page.waitForFunction(() => window.__biliweaver.settings.threadsAuto === false, null, { timeout: 3000 });
     assert.equal(await page.evaluate(() => window.playerClicks), 0, "clicks inside the panel reached the player");
     await page.waitForTimeout(1200);
     await page.screenshot({ path: path.join(process.env.SHOT_DIR || __dirname, "player-panel.png"), clip: { x: 0, y: 0, width: 1000, height: 600 } });
@@ -378,6 +387,35 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     assert.equal(await options.locator("button.switch[aria-label='Race live hosts']").getAttribute("aria-checked"), "true", "racing is on by default");
     assert.equal(await options.locator("button.switch[aria-label='Turn off live P2P (experimental)']").getAttribute("aria-checked"), "false");
     await worker.evaluate(() => chrome.storage.sync.set({ language: "auto", autoThreads: false }));
+    await options.close();
+  });
+
+  await check("Auto can be chosen for parallel threads in the popup and on the settings page", async () => {
+    await worker.evaluate(() => chrome.storage.sync.set({ language: "en", threads: 16, threadsAuto: false }));
+    const popup = await context.newPage();
+    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await popup.waitForTimeout(300);
+    assert.equal(await popup.locator("select[data-key=threads] option").first().textContent(), "Auto");
+    await popup.selectOption("select[data-key=threads]", "auto");
+    await popup.waitForTimeout(300);
+    let stored = await worker.evaluate(() => chrome.storage.sync.get(["threads", "threadsAuto"]));
+    assert.equal(stored.threadsAuto, true);
+    assert.equal(stored.threads, 16);
+    await popup.selectOption("select[data-key=threads]", "8");
+    await popup.waitForTimeout(300);
+    assert.equal((await worker.evaluate(() => chrome.storage.sync.get("threadsAuto"))).threadsAuto, false);
+    await popup.close();
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/options/options.html#video`);
+    const select = options.locator("select[aria-label='Parallel threads']");
+    assert.equal(await select.inputValue(), "8", "fixed by default");
+    await select.selectOption("auto");
+    await page.waitForFunction(() => window.__biliweaver.settings.threadsAuto === true, null, { timeout: 3000 });
+    await options.reload();
+    assert.equal(await options.locator("select[aria-label='Parallel threads']").inputValue(), "auto", "the choice shows again after a reload");
+    await options.locator("select[aria-label='Parallel threads']").selectOption("12");
+    await page.waitForFunction(() => window.__biliweaver.settings.threadsAuto === false && window.__biliweaver.settings.threads === 12, null, { timeout: 3000 });
+    await worker.evaluate(() => chrome.storage.sync.set({ language: "auto", threads: 8, threadsAuto: false }));
     await options.close();
   });
 
@@ -750,6 +788,80 @@ window.__NEPTUNE_IS_MY_WAIFU__ = { roomInitRes: { data: { playurl_info: { playur
     assert.equal(await page.evaluate(() => typeof window.RTCPeerConnection), "function", "video pages keep WebRTC");
     await worker.evaluate(() => chrome.storage.sync.set({ disableLiveP2P: false }));
     await live.waitForFunction(() => typeof window.RTCPeerConnection === "function", null, { timeout: 3000 });
+  });
+
+  await check("a bilibili page where the scripts run gets no missing script notice, and other pages get none", async () => {
+    await context.route("https://example.org/**", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html><title>other</title><p>other</p>" }));
+    const other = await context.newPage();
+    await other.goto("https://example.org/");
+    const popup = await context.newPage();
+    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await live.waitForTimeout(1500); // the engine of a page just reloaded sends its first stats within a second
+    const ids = await popup.evaluate(async () => {
+      const found = { bili: [], other: [] };
+      for (const tab of await chrome.tabs.query({})) {
+        const answer = await new Promise((resolve) => chrome.tabs.sendMessage(tab.id, { type: "ping" }, { frameId: 0 }, (a) => { void chrome.runtime.lastError; resolve(a); }));
+        if (answer?.biliweaver) found.bili.push({ id: tab.id, engine: answer.engine });
+        else found.other.push(tab.id);
+      }
+      return found;
+    });
+    assert.ok(ids.bili.length >= 1 && ids.bili.every((tab) => tab.engine === true), `relay and engine both answer on a stub bilibili page ${JSON.stringify(ids)}`);
+    const ask = (tabId) => popup.evaluate((id) => new Promise((resolve) => chrome.runtime.sendMessage({ type: "pageCheck", tabId: id }, resolve)), tabId);
+    assert.equal((await ask(ids.bili[0].id)).state, "ok");
+    const otherId = await other.evaluate(() => null).then(async () => popup.evaluate(async () => {
+      for (const tab of await chrome.tabs.query({})) {
+        const answer = await new Promise((resolve) => chrome.tabs.sendMessage(tab.id, { type: "ping" }, { frameId: 0 }, (a) => { void chrome.runtime.lastError; resolve(a); }));
+        if (!answer && tab.id !== (await chrome.tabs.getCurrent()).id) return tab.id;
+      }
+    }));
+    assert.equal((await ask(otherId)).state, "unknown", "no sign of bilibili, so nothing is said");
+    // The popup itself is the active tab here and runs no relay: with no record it stays quiet.
+    await popup.waitForTimeout(500);
+    assert.equal(await popup.locator("#missing").isHidden(), true);
+    await other.close();
+    await popup.close();
+  });
+
+  await check("a bilibili tab that ran Biliweaver and no longer answers gets a notice with a reload button", async () => {
+    const popup = await context.newPage();
+    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await popup.waitForTimeout(300);
+    const ownId = await popup.evaluate(async () => (await chrome.tabs.getCurrent()).id);
+    // Pretend this tab once ran the relay (an extension update leaves exactly that behind).
+    await worker.evaluate(async (id) => {
+      const stored = (await chrome.storage.local.get("seenTabs")).seenTabs || {};
+      stored[id] = Date.now();
+      await chrome.storage.local.set({ seenTabs: stored });
+    }, ownId);
+    await popup.waitForSelector("#missing:not([hidden])", { timeout: 9000 });
+    assert.match(await popup.locator("#missingText").textContent(), /没有加载 Biliweaver|Biliweaver is not loaded/);
+    assert.equal(await popup.locator("#reloadPage").isVisible(), true);
+    await popup.screenshot({ path: path.join(process.env.SHOT_DIR || __dirname, "popup-missing.png"), fullPage: true });
+    await worker.evaluate(() => chrome.storage.sync.set({ language: "en" }));
+    await popup.reload(); // loading a page clears its record, so it is written again
+    await popup.waitForTimeout(600);
+    await worker.evaluate(async (id) => {
+      const stored = (await chrome.storage.local.get("seenTabs")).seenTabs || {};
+      stored[id] = Date.now();
+      await chrome.storage.local.set({ seenTabs: stored });
+    }, ownId);
+    await popup.waitForSelector("#missing:not([hidden])", { timeout: 9000 });
+    assert.match(await popup.locator("#missingText").textContent(), /Biliweaver is not loaded on this page/);
+    // The settings page lists it with a button too.
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/options/options.html`);
+    await options.click("#nav button:nth-of-type(2), #nav [data-section=status]").catch(() => {});
+    const missing = await options.evaluate(() => new Promise((resolve) => chrome.runtime.sendMessage({ type: "missingPages" }, resolve)));
+    assert.ok(missing.missing.some((item) => item.tabId === ownId && item.state === "noScripts"));
+    await options.close();
+    await worker.evaluate(async (id) => {
+      const stored = (await chrome.storage.local.get("seenTabs")).seenTabs || {};
+      delete stored[id];
+      await chrome.storage.local.set({ seenTabs: stored });
+      await chrome.storage.sync.set({ language: "auto" });
+    }, ownId);
+    await popup.close();
   });
 
   await check("no page errors", async () => assert.deepEqual(errors, []));

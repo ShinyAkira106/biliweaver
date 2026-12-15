@@ -8,6 +8,7 @@ const $ = (id) => document.getElementById(id);
 let current = Settings.normalize(Settings.DEFAULTS);
 let lang = I18n.resolve("auto", navigator.language);
 let statusTimer = null;
+let missingTimer = null;
 
 // What each section holds. A row is a setting key with its control type; "custom" rows
 // draw themselves.
@@ -20,7 +21,7 @@ const SECTIONS = [
     { key: "blockIntl", type: "switch", title: "blockIntl", desc: "blockIntlDesc" }
   ] },
   { id: "video", nav: "navVideo", rows: [
-    { key: "threads", type: "select", number: true, title: "threads", desc: "threadsDesc", options: () => Settings.THREAD_CHOICES.map((value) => [value, String(value)]) },
+    { key: "threads", type: "select", number: true, title: "threads", desc: "threadsDesc", options: () => [["auto", I18n.t(lang, "threadsAutoLong")], ...Settings.THREAD_CHOICES.map((value) => [value, String(value)])] },
     { key: "autoThreads", type: "switch", title: "autoThreads", desc: "autoThreadsDesc" },
     { key: "chunkKB", type: "select", number: true, title: "chunk", desc: "chunkDesc", options: () => Settings.CHUNK_CHOICES_KB.map((value) => [value, value >= 1024 ? `${value / 1024} MB` : `${value} KB`]) },
     { key: "prefetch", type: "switch", title: "prefetch", desc: "prefetchDesc" },
@@ -96,9 +97,9 @@ function buildRow(row) {
     }));
   }
   if (row.type === "select") {
-    const select = element("select", { "aria-label": I18n.t(lang, row.title), onchange: (event) => save({ [row.key]: row.number ? Number(event.target.value) : event.target.value }) },
+    const select = element("select", { "aria-label": I18n.t(lang, row.title), onchange: (event) => save(row.key === "threads" ? Settings.threadsPatch(event.target.value) : { [row.key]: row.number ? Number(event.target.value) : event.target.value }) },
       row.options().map(([value, label]) => element("option", { value: String(value), text: label })));
-    select.value = String(current[row.key]);
+    select.value = String(row.key === "threads" ? Settings.threadsChoice(current) : current[row.key]);
     return settingRow(row, select);
   }
   if (row.type === "hosts") {
@@ -190,10 +191,31 @@ function render() {
   if (focusIndex >= 0) $("content").querySelectorAll(".setting")[focusIndex]?.querySelector("button, select, textarea")?.focus();
 
   clearInterval(statusTimer);
+  clearInterval(missingTimer);
   if (section.id === "status") {
+    $("content").querySelector("h1")?.after(element("div", { id: "missing", class: "missing-box", role: "alert", hidden: "" }));
     refreshStatus();
     statusTimer = setInterval(refreshStatus, 1000);
+    refreshMissing();
+    missingTimer = setInterval(refreshMissing, 5000);
   }
+}
+
+// Bilibili tabs that ran Biliweaver before and now get no answer from it (or only from
+// part of it) are listed with one button that reloads them. A tab that is still loading,
+// and any tab that is not from bilibili, is never listed.
+function refreshMissing() {
+  chrome.runtime.sendMessage({ type: "missingPages" }, (answer) => {
+    const box = $("missing");
+    if (!box || chrome.runtime.lastError) return;
+    const missing = answer?.missing || [];
+    box.hidden = !missing.length;
+    if (!missing.length) { box.replaceChildren(); return; }
+    box.replaceChildren(
+      element("span", { text: I18n.t(lang, "missingPagesNotice").replace("{n}", String(missing.length)) }),
+      element("button", { class: "field-button small", text: I18n.t(lang, "reloadPages"), onclick: () => { for (const { tabId } of missing) chrome.tabs.reload(tabId); box.hidden = true; } })
+    );
+  });
 }
 
 function formatBytes(bytes) {

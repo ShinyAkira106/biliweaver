@@ -4,6 +4,16 @@
 
 Full notes for every version (Chinese, English and Japanese) are on the [Releases](https://github.com/ShinyAkira106/biliweaver/releases) page; this file is the short summary.
 
+## 1.9.8 (2026-12-16)
+
+**并发线程新增“自动”（实验性）**：播放器面板、工具栏弹窗和设置页的“并发线程”最前面多了“自动”。选中后从 8 个线程起步，下载一直在排队时每次多加一档（8、12、16、24、32）试 15 秒，速度明显变快才保留，最多 32；遇到限流（429、412，或原本正常的主机返回 403）会马上退回，原有的自动保护不变。旧设置和导入的旧文件仍然有效，默认仍是固定 8 线程。新设置项 threadsAuto 会出现在诊断导出里。仍是实验性功能，尚未在真实 B 站流量上验证。
+
+**Parallel threads gets an "Auto" choice (experimental)**: "Auto" is the first choice for parallel threads in the player panel, the toolbar popup and the settings page. It starts at 8 threads and, while downloads keep waiting, tries one more step (8, 12, 16, 24, 32) for 15 seconds, keeping it only if the speed clearly rises, up to 32. Rate limiting (429, 412, or a 403 from a host that was fine) takes it back at once, and the existing automatic protection is unchanged. Old settings and imported old files stay valid, and the default is still a fixed 8 threads. The new threadsAuto setting appears in the diagnostics export. It is still experimental and has not been tried on real bilibili traffic.
+
+**页面没有加载 Biliweaver 时给出提示**：工具栏弹窗在当前 B 站标签页曾经运行过 Biliweaver、现在却没有任何回应时（例如扩展刚更新或被重新加载，旧页面里的脚本已失效），显示一条提示和“刷新页面”按钮；只加载了内容脚本、页面里的加速部分没有运行时，单独说明。设置页的状态页会列出这样的页面，并提供一个刷新它们的按钮。没有新增任何权限，所以无法读取标签页地址：从未运行过脚本的页面无法与非 B 站页面区分，不会提示；页面正在加载、标签页休眠时也不会提示。
+
+**A notice when Biliweaver is not running on a bilibili page**: when the current bilibili tab ran Biliweaver before and nothing answers now (for example the extension was updated or reloaded and the old page's script is dead), the toolbar popup shows a notice with a "Reload page" button; when only the relay is there and the page engine is not running, it says so separately. The status page of the settings lists such pages with one button that reloads them. No permission was added, so a tab's address cannot be read: a page that never ran the scripts cannot be told from a page that is not bilibili and gets no notice, and neither does a page that is still loading or a sleeping tab.
+
 ## 1.9.7 (2026-12-07)
 
 **慢线路不再接播放器正在等的分片**：某条线路比最快的线路慢 4 倍以上时，播放器在等的分片（包括备份请求）不再交给它，只由提前下载偶尔试探，变快后自动回来。两条线路都要有至少 3 次、3 分钟内的测量才会下结论；没有别的线路可用时照常使用它。开发者报告的主机列表里新增 `slow`。

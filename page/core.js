@@ -479,7 +479,7 @@
     threads() {
       const now = Date.now();
       if (guard.threadLimit !== Infinity && now - guard.lastRateHit > RECOVER_EVERY_MS) {
-        guard.threadLimit = guard.threadLimit * 2 >= bw.settings.threads ? Infinity : guard.threadLimit * 2;
+        guard.threadLimit = guard.threadLimit * 2 >= Settings.baseThreads(bw.settings) ? Infinity : guard.threadLimit * 2;
         guard.lastRateHit = now;
       }
       return Math.max(1, Math.min(wantedThreads(), guard.threadLimit));
@@ -490,8 +490,8 @@
     // window keeps it only if the speed rose by a tenth. Quiet windows give steps back.
     autoTick({ now = Date.now(), speedBps = 0, busy = false } = {}) {
       const auto = guard.auto;
-      const base = bw.settings.threads;
-      const blocked = !bw.settings.autoThreads || !bw.settings.enabled || guard.pausedUntil > now ||
+      const base = Settings.baseThreads(bw.settings);
+      const blocked = !(bw.settings.autoThreads || bw.settings.threadsAuto) || !bw.settings.enabled || guard.pausedUntil > now ||
         guard.threadLimit !== Infinity || (guard.lastRateHit && now - guard.lastRateHit < AUTO_QUIET_MS);
       if (blocked) {
         guard.auto = { ...freshAuto(), holdUntil: auto.holdUntil };
@@ -506,7 +506,7 @@
       const busyShare = auto.busy / auto.samples;
       Object.assign(auto, { windowStart: now, samples: 0, busy: 0, speedSum: 0 });
       const current = Math.max(base, auto.target);
-      const cap = Math.min(AUTO_MAX_THREADS, base * 2);
+      const cap = bw.settings.threadsAuto ? Settings.AUTO_THREADS.max : Math.min(AUTO_MAX_THREADS, base * 2);
       if (auto.trial) {
         const trial = auto.trial;
         auto.trial = null;
@@ -544,7 +544,7 @@
         pausedReason: guard.pausedReason,
         resumeInMs: Math.max(0, guard.pausedUntil - now),
         threadLimit: guard.threadLimit === Infinity ? null : guard.threadLimit,
-        autoThreads: guard.threadLimit === Infinity && guard.auto.target > bw.settings.threads ? guard.auto.target : null,
+        autoThreads: guard.threadLimit === Infinity && guard.auto.target > Settings.baseThreads(bw.settings) ? guard.auto.target : null,
         hlsFallback: guard.hlsFallback,
         prefetchHeld: bw.media.prefetchHeld()
       };
@@ -552,7 +552,7 @@
   };
   // The thread count asked for: the setting, or more while automatic steps hold.
   function wantedThreads() {
-    return Math.max(bw.settings.threads, guard.auto.target || 0);
+    return Math.max(Settings.baseThreads(bw.settings), guard.auto.target || 0);
   }
   root.document?.addEventListener("biliweaver:resume", () => bw.guard.resume());
 
@@ -848,7 +848,7 @@
         version: bw.version,
         generatedAt: new Date().toISOString(),
         page: root.location?.hostname === "live.bilibili.com" ? "live" : "video",
-        settings: { enabled: s.enabled, threads: s.threads, autoThreads: s.autoThreads, chunkKB: s.chunkKB, prefetch: s.prefetch, bufferSeconds: s.bufferSeconds, secondaryBuffer: s.secondaryBuffer, cdn: s.cdn, avoidPcdn: s.avoidPcdn, audio: s.audio, liveRace: s.liveRace, preferHls: s.preferHls, rememberHosts: s.rememberHosts },
+        settings: { enabled: s.enabled, threads: s.threads, threadsAuto: s.threadsAuto, autoThreads: s.autoThreads, chunkKB: s.chunkKB, prefetch: s.prefetch, bufferSeconds: s.bufferSeconds, secondaryBuffer: s.secondaryBuffer, cdn: s.cdn, avoidPcdn: s.avoidPcdn, audio: s.audio, liveRace: s.liveRace, preferHls: s.preferHls, rememberHosts: s.rememberHosts },
         summary: bw.timing.summary(),
         protection: bw.guard.snapshot(),
         hosts: bw.hosts.snapshot().map(({ host, speedKBps, requests, errors, cooling, slow, firstByteMs, lastError }) => ({ host, speedKBps, requests, errors, cooling, slow, firstByteMs, lastError })),

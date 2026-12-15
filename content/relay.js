@@ -113,7 +113,10 @@
   };
 
   load();
-  document.addEventListener("biliweaver:hello", send);
+  // Whether the page engine has shown itself (its hello at start, then its stats), so the
+  // toolbar popup can tell a page that runs only this relay from one that runs everything.
+  let engineSeen = false;
+  document.addEventListener("biliweaver:hello", () => { engineSeen = true; send(); });
   try {
     chrome.storage.onChanged.addListener((_changes, area) => {
       if (area === "sync") load();
@@ -137,6 +140,11 @@
   });
   try {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message?.type === "ping") {
+        if (window.top !== window) return false;
+        sendResponse({ biliweaver: true, engine: engineSeen, page: location.hostname === "live.bilibili.com" ? "live" : "video" });
+        return false;
+      }
       if (message?.type !== "selfTest" || window.top !== window) return false;
       const id = `relay-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const timer = setTimeout(() => {
@@ -153,8 +161,18 @@
     });
   } catch (_error) {}
 
+  // The top frame tells the service worker it is a bilibili page, once at start and once
+  // when loaded (the tab's own "loading" note may arrive after the first one).
+  if (window.top === window) {
+    const hello = () => { try { chrome.runtime.sendMessage({ type: "hello" })?.catch?.(() => {}); } catch (_error) {} };
+    hello();
+    if (document.readyState === "complete") hello();
+    else window.addEventListener("load", hello, { once: true });
+  }
+
   let lastStats = null;
   document.addEventListener("biliweaver:stats", (event) => {
+    engineSeen = true;
     if (!alive) return;
     try {
       lastStats = JSON.parse(event.detail);

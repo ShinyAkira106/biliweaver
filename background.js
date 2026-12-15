@@ -86,7 +86,83 @@ function updateBadge(tabId) {
   chrome.action.setBadgeText({ tabId, text }).catch(() => {});
 }
 
+// Which tabs have run Biliweaver's relay on their current page. A tab's address is not
+// readable without the tabs permission, so this is how a bilibili tab is told from any other:
+// the relay says hello when its page loads. It is kept in storage.local so it survives the
+// service worker sleeping and the extension being updated while the page stays open; that is
+// the case where the page's old script is gone and a reload is the only cure.
+const SEEN_KEY = "seenTabs";
+let seenQueue = Promise.resolve();
+function changeSeen(change) {
+  seenQueue = seenQueue.then(() => new Promise((resolve) => {
+    chrome.storage.local.get(SEEN_KEY, (stored) => {
+      const seen = stored?.[SEEN_KEY] && typeof stored[SEEN_KEY] === "object" ? stored[SEEN_KEY] : {};
+      change(seen);
+      chrome.storage.local.set({ [SEEN_KEY]: seen }, () => { void chrome.runtime.lastError; resolve(seen); });
+    });
+  })).catch(() => {});
+  return seenQueue;
+}
+const readSeen = () => changeSeen(() => {});
+chrome.runtime.onStartup?.addListener(() => { changeSeen((seen) => { for (const key of Object.keys(seen)) delete seen[key]; }); });
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function pingTab(tabId) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, { type: "ping" }, { frameId: 0 }, (answer) => {
+        void chrome.runtime.lastError; // "Receiving end does not exist": nothing runs there
+        resolve(answer && answer.biliweaver === true ? answer : null);
+      });
+    } catch (_error) {
+      resolve(null);
+    }
+  });
+}
+// "ok": the relay and the page engine both answer. "noEngine": the relay answers, the engine
+// does not. "noScripts": this tab ran Biliweaver on its page and nothing answers now.
+// "unknown": nothing answers and there is no sign it is a bilibili page. "wait": still
+// loading or asleep, so nothing can be said yet. A page that has only just loaded is given a
+// few seconds before it is judged.
+async function checkTab(tabId, seenMap) {
+  let tab = null;
+  try { tab = await chrome.tabs.get(tabId); } catch (_error) { return "gone"; }
+  if (!tab || tab.discarded || tab.status === "loading") return "wait";
+  const seen = (seenMap || await readSeen())[tabId] || tabs.has(tabId);
+  let answer = null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    answer = await pingTab(tabId);
+    if (answer?.engine) return "ok";
+    if (!answer && !seen) return "unknown";
+    if (attempt < 3) await sleep(700);
+  }
+  return answer ? "noEngine" : "noScripts";
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message?.type === "hello" && Number.isInteger(sender.tab?.id) && (sender.frameId ?? 0) === 0) {
+    const tabId = sender.tab.id;
+    changeSeen((seen) => { seen[tabId] = Date.now(); });
+    return false;
+  }
+  if (message?.type === "pageCheck" && Number.isInteger(message.tabId)) {
+    checkTab(message.tabId).then((state) => reply({ state }));
+    return true;
+  }
+  if (message?.type === "missingPages") {
+    (async () => {
+      const seen = await readSeen();
+      const missing = [];
+      await Promise.all(Object.keys(seen).map(async (key) => {
+        const tabId = Number(key);
+        const state = await checkTab(tabId, seen);
+        if (state === "gone") changeSeen((map) => { delete map[key]; });
+        else if (state === "noScripts" || state === "noEngine") missing.push({ tabId, state });
+      }));
+      reply({ missing });
+    })();
+    return true;
+  }
   if (message?.type === "stats" && Number.isInteger(sender.tab?.id)) {
     const tabId = sender.tab.id;
     if (!tabs.has(tabId)) tabs.set(tabId, new Map());
@@ -118,9 +194,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (info.status !== "loading") return;
   tabs.delete(tabId);
+  changeSeen((seen) => { delete seen[tabId]; });
   chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
+  changeSeen((seen) => { delete seen[tabId]; });
   tabs.delete(tabId);
   titles.delete(tabId);
 });

@@ -18,7 +18,7 @@ function render() {
   lang = I18n.resolve(current.language, navigator.language);
   I18n.apply(document, lang);
   for (const input of inputs) {
-    const value = current[input.dataset.key];
+    const value = input.dataset.key === "threads" ? Settings.threadsChoice(current) : current[input.dataset.key];
     if (input.type === "checkbox") input.checked = value === true;
     else input.value = String(value);
   }
@@ -40,6 +40,7 @@ for (const input of inputs) {
   const key = input.dataset.key;
   input.addEventListener("change", () => {
     if (input.type === "checkbox") save({ [key]: input.checked });
+    else if (key === "threads") save(Settings.threadsPatch(input.value));
     else save({ [key]: "number" in input.dataset ? Number(input.value) : input.value });
   });
 }
@@ -73,8 +74,8 @@ async function refreshStats() {
     const notes = [];
     if (guard.paused && guard.pausedReason === "network") notes.push([I18n.t(lang, "networkPausedNotice"), false]);
     else if (guard.paused) notes.push([I18n.t(lang, "pausedNotice").replace("{min}", String(Math.max(1, Math.ceil((guard.resumeInMs || 0) / 60000)))), false]);
-    if (guard.threadLimit && guard.threadLimit < current.threads) notes.push([I18n.t(lang, "throttledNotice").replace("{n}", String(guard.threadLimit)), false]);
-    if (guard.autoThreads && guard.autoThreads > current.threads) notes.push([I18n.t(lang, "autoThreadsNotice").replace("{n}", String(guard.autoThreads)), true]);
+    if (guard.threadLimit && guard.threadLimit < Settings.baseThreads(current)) notes.push([I18n.t(lang, "throttledNotice").replace("{n}", String(guard.threadLimit)), false]);
+    if (guard.autoThreads && guard.autoThreads > Settings.baseThreads(current)) notes.push([I18n.t(lang, "autoThreadsNotice").replace("{n}", String(guard.autoThreads)), true]);
     if (guard.hlsFallback && stats?.page === "live") notes.push([I18n.t(lang, "hlsFallbackNotice"), false]);
     if (guard.prefetchHeld && current.prefetch) notes.push([I18n.t(lang, guard.prefetchHeld === "saveData" ? "prefetchHeldSaveData" : "prefetchHeldPaused"), true]);
     $("notices").replaceChildren(...notes.map(([text, info]) => {
@@ -114,6 +115,37 @@ async function refreshStats() {
   });
 }
 setInterval(refreshStats, 1000);
+
+// A bilibili page where Biliweaver does not run gets a notice with a reload button. The
+// service worker decides (it asks the page and waits for a late answer); a page that is not
+// from bilibili never gets one.
+let checkedTabId = null;
+let checking = false;
+async function checkPage() {
+  if (checking) return;
+  checking = true;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) { checking = false; return; }
+    checkedTabId = tab.id;
+    chrome.runtime.sendMessage({ type: "pageCheck", tabId: tab.id }, (answer) => {
+      checking = false;
+      if (chrome.runtime.lastError) return;
+      const state = answer?.state;
+      const key = state === "noScripts" ? "noScriptsNotice" : state === "noEngine" ? "noEngineNotice" : "";
+      $("missing").hidden = !key;
+      if (key) $("missingText").textContent = I18n.t(lang, key);
+    });
+  } catch (_error) {
+    checking = false;
+  }
+}
+$("reloadPage").addEventListener("click", () => {
+  if (checkedTabId !== null) chrome.tabs.reload(checkedTabId);
+  window.close();
+});
+checkPage();
+setInterval(checkPage, 4000);
 
 // Hovering a truncated host name scrolls the rest into view.
 document.addEventListener("mouseover", (event) => {

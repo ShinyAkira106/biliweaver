@@ -38,6 +38,7 @@
     rememberHosts: true,
     disableLiveP2P: false,
     threads: 8,
+    threadsAuto: false,
     autoThreads: false,
     chunkKB: 512,
     prefetch: true,
@@ -86,6 +87,7 @@
       rememberHosts: source.rememberHosts !== false,
       disableLiveP2P: source.disableLiveP2P === true,
       threads: nearest(THREAD_CHOICES, source.threads, DEFAULTS.threads),
+      threadsAuto: source.threadsAuto === true,
       autoThreads: source.autoThreads === true,
       chunkKB: nearest(CHUNK_CHOICES_KB, source.chunkKB, DEFAULTS.chunkKB),
       prefetch: source.prefetch !== false,
@@ -104,6 +106,12 @@
     };
   }
 
-  const api = Object.freeze({ DEFAULTS, MIRRORS, THREAD_CHOICES, CHUNK_CHOICES_KB, BUFFER_CHOICES_S, CDN_MODES, normalize, cleanHosts, STORAGE_CACHE_KEY: "biliweaver:settings" });
+  // "Auto" for the thread count: start at 8 and let the engine step up to 32 (experimental).
+  const AUTO_THREADS = Object.freeze({ start: 8, max: 32 });
+  const baseThreads = (s) => (s && s.threadsAuto === true ? AUTO_THREADS.start : Number(s && s.threads) || DEFAULTS.threads);
+  const threadsChoice = (s) => (s && s.threadsAuto === true ? "auto" : s.threads);
+  const threadsPatch = (value) => (value === "auto" ? { threadsAuto: true } : { threadsAuto: false, threads: Number(value) });
+
+  const api = Object.freeze({ DEFAULTS, AUTO_THREADS, baseThreads, threadsChoice, threadsPatch, MIRRORS, THREAD_CHOICES, CHUNK_CHOICES_KB, BUFFER_CHOICES_S, CDN_MODES, normalize, cleanHosts, STORAGE_CACHE_KEY: "biliweaver:settings" });
   Object.defineProperty(scope, "BiliweaverSettings", { value: api, configurable: false, enumerable: false, writable: false });
 })(globalThis);

@@ -119,3 +119,9 @@ html { background: var(--bg); }
 @media (prefers-color-scheme: dark) { .notice { background: #3a2f1c; color: #f0c27a; } }
 .row-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .row-text small { color: var(--muted); font-size: 11px; line-height: 1.35; }
+.notice.missing { margin: 8px 12px 0; display: flex; align-items: center; gap: 8px; }
+.notice.missing[hidden] { display: none; }
+.notice.missing span { flex: 1; }
+.notice-button { flex: none; height: 26px; padding: 0 10px; border: 1px solid currentColor; border-radius: 6px; background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
+.notice-button:hover { background: rgba(0, 0, 0, .06); }
+.notice-button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }

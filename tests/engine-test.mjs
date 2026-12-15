@@ -1166,6 +1166,44 @@ test("threads step up only while it helps, and step back after rate limiting", (
   setSettings({});
 });
 
+test("auto threads start at 8, step up toward 32 and step back after rate limiting", () => {
+  bw.guard.reset();
+  let now = Date.now() + 2 * 60 * 60 * 1000;
+  const tickWindow = (speedBps, busy) => {
+    for (let i = 0; i < 15; i += 1) { now += 1000; bw.guard.autoTick({ now, speedBps, busy }); }
+  };
+  setSettings({ threads: 4, threadsAuto: true, autoThreads: false });
+  assert.equal(bw.settings.threadsAuto, true);
+  assert.equal(bw.guard.threads(), 8, "auto starts at 8, whatever the fixed number was");
+  bw.guard.autoTick({ now, speedBps: 1000, busy: true });
+  tickWindow(1000, true);
+  assert.equal(bw.guard.threads(), 12, "requests kept waiting: one step up, without the old switch");
+  tickWindow(1200, true);
+  tickWindow(1500, true);
+  assert.equal(bw.guard.threads(), 16);
+  let speed = 1500;
+  for (let i = 0; i < 12 && bw.guard.threads() < 32; i += 1) { speed *= 1.3; tickWindow(speed, true); }
+  assert.equal(bw.guard.threads(), 32, "rises while it helps, up to 32");
+  for (let i = 0; i < 4; i += 1) { speed *= 1.3; tickWindow(speed, true); }
+  assert.equal(bw.guard.threads(), 32, "and no further");
+  for (let i = 0; i < 3; i += 1) bw.guard.rateLimited("upos-sz-mirrorali.bilivideo.com", 429);
+  assert.equal(bw.guard.snapshot().threadLimit, 16, "rate limiting halves the raised count");
+  assert.equal(bw.guard.threads(), 8, "and the added steps go first, back to the start");
+  assert.equal(bw.guard.snapshot().autoThreads, null);
+  bw.guard.reset();
+  setSettings({ threads: 16, threadsAuto: false, autoThreads: false });
+  bw.guard.autoTick({ now, speedBps: 1000, busy: true });
+  tickWindow(1000, true);
+  assert.equal(bw.guard.threads(), 16, "fixed counts are untouched when auto is off");
+  const normalized = context.BiliweaverSettings.normalize({ threads: 12 });
+  assert.equal(normalized.threadsAuto, false, "old settings stay fixed");
+  assert.equal(context.BiliweaverSettings.normalize({ threadsAuto: "yes" }).threadsAuto, false);
+  assert.equal(JSON.stringify(context.BiliweaverSettings.threadsPatch("auto")), '{"threadsAuto":true}');
+  assert.equal(JSON.stringify(context.BiliweaverSettings.threadsPatch("24")), '{"threadsAuto":false,"threads":24}');
+  bw.guard.reset();
+  setSettings({});
+});
+
 const LIVE_PATH = "/live-bvc/1/live_1_bluray/";
 const livePlayInfo = (p2p = true) => ({ playurl_info: { playurl: {
   p2p_data: { p2p, p2p_type: 3, m_p2p: p2p, m_servers: ["peer.example.com"] },

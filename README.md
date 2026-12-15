@@ -56,11 +56,11 @@ A weave button sits next to the settings gear and opens a small panel in the pla
 
 ![Common settings](docs/images/settings-examples.png)
 
-默认值适合大多数人。线程默认 8，预缓冲 45 秒，CDN 线路选“自动”，音频加速和保留看过的部分默认打开。实验性功能默认关闭：二级缓冲、自动增加线程、关闭直播 P2P。设置在工具栏弹窗和完整设置页里，界面支持简体中文、English 和日本語。
+默认值适合大多数人。线程默认 8，预缓冲 45 秒，CDN 线路选“自动”，音频加速和保留看过的部分默认打开。实验性功能默认关闭：二级缓冲、自动增加线程、关闭直播 P2P。“并发线程”可以选“自动”（实验性）：从 8 起步，下载一直在排队且速度确有提升时最多加到 32，遇到限流会马上退回。设置在工具栏弹窗和完整设置页里，界面支持简体中文、English 和日本語。如果某个 B 站页面曾经运行过 Biliweaver、现在却没有回应（比如扩展刚更新），弹窗会提示你刷新页面。
 
-The defaults suit most people: 8 threads, 45 seconds of buffer ahead, CDN route on Auto, and Accelerate audio and Keep played data on. Experimental features are off by default: second buffer, automatic threads and turning off live P2P. Settings live in the toolbar popup and the full settings page, in Simplified Chinese, English and Japanese.
+The defaults suit most people: 8 threads, 45 seconds of buffer ahead, CDN route on Auto, and Accelerate audio and Keep played data on. Experimental features are off by default: second buffer, automatic threads and turning off live P2P. Parallel threads can be set to Auto (experimental): it starts at 8, adds steps up to 32 while downloads keep waiting and the speed really rises, and steps back at once on rate limiting. Settings live in the toolbar popup and the full settings page, in Simplified Chinese, English and Japanese. If a bilibili page ran Biliweaver before and no longer answers (for example right after an update), the popup tells you to reload it.
 
-既定値は、スレッド 8、先読み 45 秒、CDN ルートは自動、音声の高速化と再生済みの保持はオンです。実験的な機能（二次バッファ、スレッドの自動増加、ライブの P2P オフ）は既定ではオフです。設定はツールバーのポップアップと設定画面から開け、簡体字中国語、English、日本語に対応しています。
+既定値は、スレッド 8、先読み 45 秒、CDN ルートは自動、音声の高速化と再生済みの保持はオンです。実験的な機能（二次バッファ、スレッドの自動増加、ライブの P2P オフ）は既定ではオフです。同時スレッド数は「自動」（実験的）にでき、8 から始めて、待ちが続き速度が実際に上がるときだけ最大 32 まで増やし、制限を受けるとすぐに戻します。設定はツールバーのポップアップと設定画面から開け、簡体字中国語、English、日本語に対応しています。以前 Biliweaver が動いていた bilibili のページが応答しなくなった場合（更新直後など）は、ポップアップが再読み込みを促します。
 
 ## 自己验证 / Check it yourself / 自分で確かめる
 

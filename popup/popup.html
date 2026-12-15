@@ -28,12 +28,17 @@
   </section>
   <p class="hint" id="pageHint"></p>
   <div class="notices" id="notices"></div>
+  <div class="notice missing" id="missing" role="alert" hidden>
+    <span id="missingText"></span>
+    <button class="notice-button" id="reloadPage" type="button" data-i18n="reloadThisPage"></button>
+  </div>
 
   <section>
     <h2 data-i18n="secVideo"></h2>
     <label class="row">
       <span data-i18n="threads"></span>
       <select data-key="threads" data-number>
+        <option value="auto" data-i18n="threadsAutoShort"></option>
         <option>2</option><option>4</option><option>8</option><option>12</option>
         <option>16</option><option>24</option><option>32</option>
       </select>

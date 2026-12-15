@@ -383,7 +383,7 @@
       <div class="group">
         <div class="label" data-i18n="threads"></div>
         <div class="segments" data-key="threads">
-          <button data-value="4">4</button><button data-value="8">8</button><button data-value="16">16</button><button data-value="32">32</button>
+          <button data-value="auto" data-i18n="threadsAutoShort"></button><button data-value="4">4</button><button data-value="8">8</button><button data-value="16">16</button><button data-value="32">32</button>
         </div>
       </div>
       <div class="group">
@@ -465,6 +465,7 @@
     .group{margin:8px 0}
     .label{font-size:12px;color:hsla(0,0%,100%,.6);margin-bottom:5px}
     .segments{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+    .segments[data-key=threads]{grid-template-columns:repeat(5,1fr)}
     button{font:inherit;color:inherit;cursor:pointer;border:0;background:none;padding:0}
     .segments button{height:26px;border-radius:4px;background:hsla(0,0%,100%,.08);font-size:12px}
     .segments button:hover{background:hsla(0,0%,100%,.16)}
@@ -567,8 +568,8 @@
       group.addEventListener("click", (event) => {
         const button = event.target.closest("button[data-value]");
         if (!button) return;
-        const value = group.dataset.key === "threads" ? Number(button.dataset.value) : button.dataset.value;
-        save({ [group.dataset.key]: value });
+        if (group.dataset.key === "threads") save(Settings.threadsPatch(button.dataset.value));
+        else save({ [group.dataset.key]: button.dataset.value });
       });
     });
     root.querySelector(".more").addEventListener("click", () => {
@@ -849,8 +850,8 @@
     if (!installed || (stats?.version && stats.version !== installed)) items.push({ text: t("staleTabNotice"), action: "reload" });
     if (guard.paused && guard.pausedReason === "network") items.push({ text: t("networkPausedNotice"), action: "resume" });
     else if (guard.paused) items.push({ text: t("pausedNotice").replace("{min}", String(Math.max(1, Math.ceil((guard.resumeInMs || 0) / 60000)))), action: "resume" });
-    if (guard.threadLimit && guard.threadLimit < settings.threads) items.push({ text: t("throttledNotice").replace("{n}", String(guard.threadLimit)) });
-    if (guard.autoThreads && guard.autoThreads > settings.threads) items.push({ text: t("autoThreadsNotice").replace("{n}", String(guard.autoThreads)), info: true });
+    if (guard.threadLimit && guard.threadLimit < Settings.baseThreads(settings)) items.push({ text: t("throttledNotice").replace("{n}", String(guard.threadLimit)) });
+    if (guard.autoThreads && guard.autoThreads > Settings.baseThreads(settings)) items.push({ text: t("autoThreadsNotice").replace("{n}", String(guard.autoThreads)), info: true });
     if (guard.hlsFallback && location.hostname === "live.bilibili.com") items.push({ text: t("hlsFallbackNotice") });
     if (guard.prefetchHeld && settings.prefetch) items.push({ text: t(guard.prefetchHeld === "saveData" ? "prefetchHeldSaveData" : "prefetchHeldPaused"), info: true });
     const key = JSON.stringify(items) + lang;
@@ -941,8 +942,8 @@
     panelRoot.querySelectorAll(".toggle").forEach((toggle) => toggle.setAttribute("aria-checked", String(settings[toggle.dataset.key] === true)));
     panelRoot.querySelectorAll(".segments").forEach((group) => {
       group.querySelectorAll("button").forEach((button) => {
-        const value = group.dataset.key === "threads" ? Number(button.dataset.value) : button.dataset.value;
-        button.setAttribute("aria-pressed", String(settings[group.dataset.key] === value));
+        const current = group.dataset.key === "threads" ? String(Settings.threadsChoice(settings)) : settings[group.dataset.key];
+        button.setAttribute("aria-pressed", String(current === button.dataset.value));
       });
     });
     panelRoot.querySelector(".live-only").hidden = location.hostname !== "live.bilibili.com";
